@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.1.0] - 2026-12-18
+
+### Added
+- **Built-In Live Security Audit (`s` hotkey & `--scan` / `--audit` CLI)**:
+  - Queries OSV.dev batch API (`https://api.osv.dev/v1/querybatch`) across global `npm`, direct `pip`, lockfiles, and deduplicated `Ubuntu:<ver>` / `Debian:<ver>` source packages (supports `--offline` to skip network queries).
+  - Parses pending `apt list --upgradable` `*-security` updates rolled up cleanly by source package and enriched with official OSV USN IDs.
+  - Cross-references `pro status` on Ubuntu to group Universe `esm-apps` USN gaps cleanly and automatically notes mitigated Ubuntu system-CA `certifi` false positives.
+  - Adds local AI/supply-chain & host hygiene checks: missing `~/.npmrc` `min-release-age` cooldown, unpinned `npx`/`uvx` MCP server configs, loose MCP file permissions / stray editor backups, Tailscale `RunSSH` ACL reminder, floating container tags, and Nextcloud `richdocumentscode` (`CVE-2026-110447` CISA KEV).
+  - Full `ncrush` **L1 Security Audit View** (with `..` top back row, anchored `[s] Security Audit` summary bar on L0 Overview, `r` rescan, `e` CSV report export) and **L2 Finding Deep-Dive** card showing advisories, remediation commands, and OSV reference URLs.
+  - Supports `nbom --scan -s`, `nbom --scan --json`, and `nbom --scan -e audit.csv`.
+- **OSV/Syft-Ready Distro PURL Qualifiers**:
+  - Enriched `apt` (`pkg:deb/...`) and `rpm` (`pkg:rpm/...`) Package URLs with `&distro=<id>-<version>` (e.g. `?arch=amd64&distro=ubuntu-26.04`) for higher accuracy in external vulnerability scanners.
+
+---
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

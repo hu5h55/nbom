@@ -33,6 +33,7 @@ def _sample_telemetry():
 class TestPurlAndClassify(unittest.TestCase):
     def test_purl_formats(self):
         self.assertEqual(nbom.make_purl('apt', 'openssl', '3.5.5', 'amd64', 'ubuntu'), 'pkg:deb/ubuntu/openssl@3.5.5?arch=amd64')
+        self.assertEqual(nbom.make_purl('apt', 'openssl', '3.5.5', 'amd64', 'ubuntu', '26.04'), 'pkg:deb/ubuntu/openssl@3.5.5?arch=amd64&distro=ubuntu-26.04')
         self.assertEqual(nbom.make_purl('npm', '@scope/pkg', '1.2.3'), 'pkg:npm/%40scope/pkg@1.2.3')
         self.assertEqual(nbom.make_purl('pypi', 'PyYAML', '6.0.2'), 'pkg:pypi/pyyaml@6.0.2')
         self.assertEqual(nbom.make_purl('docker', 'jellyfin/jellyfin', '12.4.0'), 'pkg:docker/jellyfin/jellyfin@12.4.0')
@@ -128,6 +129,59 @@ class TestNcrushAlignmentAndTheme(unittest.TestCase):
 
             exp_l, _, _ = nbom.render_export_checkpoint_view(tel, layout, 'full', Path('/tmp/out.sbom'), tel['packages'])
             self._assert_aligned_and_signed(exp_l, expected_outer)
+
+            sample_audit = {
+                'host': 'fimbulvetr',
+                'os': tel['os'],
+                'scanned_at': tel['collected_at'],
+                'elapsed_s': 2.1,
+                'osv_status': 'ok',
+                'osv_queries': 120,
+                'pro_attached': False,
+                'suppressed': ['python3-certifi uses system CA'],
+                'counts': {'CRITICAL': 0, 'HIGH': 1, 'MED': 1, 'INFO': 1, 'PASS': 1},
+                'findings': [
+                    {'severity': 'HIGH', 'source': 'apt-sec', 'title': 'curl (3 pkgs)', 'component': 'curl', 'installed': '8.18.0-1ubuntu2.8', 'fixed': '8.18.0-1ubuntu2.9', 'action_short': 'apt upgrade', 'advisories': ['CVE-2026-111481'], 'summary': 'Pending curl security patch', 'remediation': 'sudo apt update && sudo apt upgrade', 'reference': 'https://ubuntu.com/security/notices'},
+                    {'severity': 'MED', 'source': 'esm-apps', 'title': 'Ubuntu Pro ESM (6 pkgs)', 'component': 'ffmpeg, 7zip', 'installed': '6 pkg(s)', 'fixed': 'esm-apps', 'action_short': 'pro attach', 'advisories': ['USN-8469-1'], 'summary': 'Universe USNs available via Ubuntu Pro', 'remediation': 'sudo pro attach <token>', 'reference': 'https://ubuntu.com/pro'},
+                    {'severity': 'INFO', 'source': 'ai-npm', 'title': 'npm missing min-release-age', 'component': '~/.npmrc', 'installed': 'unset', 'fixed': 'min-release-age=7', 'action_short': 'set ~/.npmrc', 'advisories': ['SUPPLY-CHAIN'], 'summary': 'Add cooldown', 'remediation': 'echo min-release-age=7 >> ~/.npmrc', 'reference': ''},
+                    {'severity': 'PASS', 'source': 'osv-direct', 'title': 'npm & direct pip clean', 'component': 'npm + pip', 'installed': '8 checked', 'fixed': '0 vulns', 'action_short': 'verified', 'advisories': ['OSV-CLEAN'], 'summary': '0 vulns', 'remediation': 'None', 'reference': ''},
+                ],
+            }
+            aud_i, _, aud_entries = nbom.render_security_audit_view(sample_audit, layout, interactive=True)
+            self._assert_aligned_and_signed(aud_i, expected_outer)
+            self.assertEqual(aud_entries[0], ('back', None))
+
+            aud_s, _, _ = nbom.render_security_audit_view(sample_audit, layout, interactive=False)
+            self._assert_aligned_and_signed(aud_s, expected_outer)
+
+            det_l, _ = nbom.render_finding_detail_view(sample_audit['findings'][0], layout)
+            self._assert_aligned_and_signed(det_l, expected_outer)
+
+            ov_with_aud, _, _ = nbom.render_overview_card(tel, layout, interactive=True, last_audit=sample_audit)
+            self._assert_aligned_and_signed(ov_with_aud, expected_outer)
+
+    def test_apt_upgradable_parser_and_audit_csv_export(self):
+        raw = (
+            'Listing...\n'
+            'curl/resolute-updates,resolute-security 8.18.0-1ubuntu2.9 amd64 [upgradable from: 8.18.0-1ubuntu2.8]\n'
+            'foo/resolute-updates 1.2.3 all [upgradable from: 1.2.2]\n'
+        )
+        parsed = nbom.parse_apt_upgradable(raw)
+        self.assertTrue(parsed['curl']['security'])
+        self.assertEqual(parsed['curl']['candidate'], '8.18.0-1ubuntu2.9')
+        self.assertFalse(parsed['foo']['security'])
+
+        tel = _sample_telemetry()
+        audit = nbom.run_security_audit(tel, offline=True)
+        self.assertIn('findings', audit)
+        with tempfile.TemporaryDirectory() as tmp:
+            ok, saved, cnt = nbom.export_audit_csv(audit, Path(tmp) / 'sec_report')
+            self.assertTrue(ok)
+            self.assertEqual(saved.suffix, '.csv')
+            self.assertEqual(cnt, len(audit['findings']))
+            with open(saved, encoding='utf-8', newline='') as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(tuple(rows[0].keys()), nbom.AUDIT_CSV_FIELDS)
 
     def test_adaptive_light_dark_theme_and_border_pulse(self):
         self.assertGreater(nbom._parse_osc11_lum('\x1b]11;rgb:ffff/ffff/ffff\x07'), 0.9)

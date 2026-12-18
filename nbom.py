@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 ################################################################################
 # nbom — Host Software Bill of Materials TUI/CLI & CSV Exporter (ncrush UIUX)
-# Version: 1.0.0
+# Version: 1.1.0
 ################################################################################
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 import argparse
 import csv
@@ -26,7 +26,9 @@ import textwrap
 import time
 import tty
 import unicodedata
+import urllib.error
 import urllib.parse
+import urllib.request
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -89,6 +91,23 @@ CSV_FIELDS = (
     'host',
     'collected_at',
 )
+
+AUDIT_CSV_FIELDS = (
+    'severity',
+    'category',
+    'title',
+    'component',
+    'installed_version',
+    'fixed_version',
+    'advisories',
+    'summary',
+    'remediation',
+    'reference',
+    'host',
+    'scanned_at',
+)
+
+SEV_RANK = {'CRITICAL': 0, 'HIGH': 1, 'MED': 2, 'INFO': 3, 'PASS': 4}
 
 ECOSYSTEM_ORDER = ('runtime', 'docker', 'npm', 'pypi', 'snap', 'flatpak', 'binary', 'lockfile', 'apt', 'rpm', 'pacman', 'brew', 'cargo')
 DEFAULT_COLLAPSED = set(ECOSYSTEM_ORDER)
@@ -416,7 +435,7 @@ def get_os_info() -> dict:
     return info
 
 
-def make_purl(ecosystem: str, name: str, version: str, arch: str = '', distro: str = 'linux') -> str:
+def make_purl(ecosystem: str, name: str, version: str, arch: str = '', distro: str = 'linux', distro_ver: str = '') -> str:
     clean_name = (name or '').strip()
     clean_ver = (version or '').strip()
     enc_ver = urllib.parse.quote(clean_ver, safe='.-_+') if clean_ver and clean_ver != 'unknown' else ''
@@ -424,11 +443,21 @@ def make_purl(ecosystem: str, name: str, version: str, arch: str = '', distro: s
 
     if ecosystem == 'apt':
         enc_name = urllib.parse.quote(clean_name.lower(), safe='.-_+')
-        q = f'?arch={urllib.parse.quote(arch)}' if arch else ''
+        qs = []
+        if arch:
+            qs.append(f'arch={urllib.parse.quote(arch)}')
+        if distro and distro_ver:
+            qs.append(f'distro={urllib.parse.quote(f"{distro}-{distro_ver}")}')
+        q = ('?' + '&'.join(qs)) if qs else ''
         return f'pkg:deb/{urllib.parse.quote(distro)}/{enc_name}{ver_sfx}{q}'
     if ecosystem == 'rpm':
         enc_name = urllib.parse.quote(clean_name, safe='.-_+')
-        q = f'?arch={urllib.parse.quote(arch)}' if arch else ''
+        qs = []
+        if arch:
+            qs.append(f'arch={urllib.parse.quote(arch)}')
+        if distro and distro_ver:
+            qs.append(f'distro={urllib.parse.quote(f"{distro}-{distro_ver}")}')
+        q = ('?' + '&'.join(qs)) if qs else ''
         return f'pkg:rpm/{urllib.parse.quote(distro)}/{enc_name}{ver_sfx}{q}'
     if ecosystem == 'npm':
         if clean_name.startswith('@') and '/' in clean_name:
@@ -508,10 +537,11 @@ def make_pkg(
     distro: str = 'linux',
     category: str = '',
     summary: str = '',
+    distro_ver: str = '',
 ) -> dict:
     ver = (version or 'unknown').strip()
     cat = category or classify_category(name, summary, ecosystem)
-    purl = make_purl(ecosystem, name, ver, arch=arch, distro=distro)
+    purl = make_purl(ecosystem, name, ver, arch=arch, distro=distro, distro_ver=distro_ver)
     return {
         'id': f'{ecosystem}:{name}:{ver}',
         'name': name,
@@ -714,6 +744,7 @@ def collect_apt(os_info: dict, collected_at: str) -> list:
             distro=distro,
             category=classify_category(name, sec, 'apt'),
             summary=summary,
+            distro_ver=os_info.get('version', ''),
         ))
     return pkgs
 
@@ -1127,7 +1158,7 @@ def collect_extra_pkg_managers(os_info: dict, collected_at: str) -> list:
             for ln in out.splitlines():
                 p = ln.split('\t')
                 if len(p) >= 3:
-                    pkgs.append(make_pkg(p[0], p[1], 'rpm', 'direct', p[2], p[0], 'rpmdb', 'rpm', host, collected_at, distro, summary=p[3] if len(p) > 3 else ''))
+                    pkgs.append(make_pkg(p[0], p[1], 'rpm', 'direct', p[2], p[0], 'rpmdb', 'rpm', host, collected_at, distro, summary=p[3] if len(p) > 3 else '', distro_ver=os_info.get('version', '')))
 
     if shutil.which('pacman'):
         rc, out, _ = run_cmd(['pacman', '-Q'], timeout=6.0)
@@ -1328,8 +1359,599 @@ def export_sbom_csv(packages: list, out_path: Path) -> tuple:
         return False, target, str(exc)
 
 
+def default_audit_path(os_info: dict, directory: Path = None) -> Path:
+    day = datetime.now().strftime('%Y-%m-%d')
+    host = re.sub(r'[^A-Za-z0-9._-]+', '-', os_info.get('host', 'host'))
+    base = directory if directory is not None else Path.cwd()
+    return base / f'{host}_audit_{day}.csv'
+
+
+def export_audit_csv(audit: dict, out_path: Path) -> tuple:
+    """Atomically write security audit findings as RFC 4180 CSV."""
+    target = Path(out_path)
+    if target.suffix.lower() not in ('.csv', '.sbom'):
+        target = Path(str(target) + '.csv')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    host = audit.get('host', socket.gethostname())
+    scanned_at = audit.get('scanned_at', '')
+    findings = audit.get('findings') or []
+
+    fd, tmp_name = tempfile.mkstemp(prefix='.nbom_audit_', suffix='.tmp', dir=str(target.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=AUDIT_CSV_FIELDS, extrasaction='ignore')
+            writer.writeheader()
+            for it in findings:
+                row = {
+                    'severity': it.get('severity', 'INFO'),
+                    'category': it.get('source', ''),
+                    'title': it.get('title', ''),
+                    'component': it.get('component', ''),
+                    'installed_version': it.get('installed', ''),
+                    'fixed_version': it.get('fixed', ''),
+                    'advisories': ';'.join(it.get('advisories') or []),
+                    'summary': it.get('summary', ''),
+                    'remediation': it.get('remediation', ''),
+                    'reference': it.get('reference', ''),
+                    'host': host,
+                    'scanned_at': scanned_at,
+                }
+                writer.writerow(row)
+        os.replace(tmp_name, target)
+        return True, target, len(findings)
+    except Exception as exc:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return False, target, str(exc)
+
+
 ################################################################################
-# ncrush Layout & Rendering (L0 Overview, L1 Focus, L2 Export Checkpoint)
+# Security Audit Engine (OSV.dev + APT Security + AI / Supply-Chain Hygiene)
+################################################################################
+
+def _osv_querybatch(queries: list, timeout: float = 15.0) -> list:
+    if not queries:
+        return []
+    req = urllib.request.Request(
+        'https://api.osv.dev/v1/querybatch',
+        data=json.dumps({'queries': queries}).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'User-Agent': f'nbom/{VERSION}'},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8', errors='ignore')).get('results', [])
+
+
+def _osv_fetch_vuln(vuln_id: str, timeout: float = 6.0) -> dict:
+    try:
+        req = urllib.request.Request(
+            f'https://api.osv.dev/v1/vulns/{urllib.parse.quote(vuln_id, safe=".-_")}',
+            headers={'User-Agent': f'nbom/{VERSION}'},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            d = json.loads(resp.read().decode('utf-8', errors='ignore'))
+        summary = (d.get('summary') or ((d.get('details') or '').splitlines()[0] if d.get('details') else '')).strip()
+        aliases = d.get('aliases') or []
+        sev = (d.get('database_specific') or {}).get('severity') or ''
+        if not sev and d.get('severity'):
+            sev = d['severity'][0].get('score', '')
+        return {'id': vuln_id, 'summary': summary[:200], 'aliases': aliases, 'severity': str(sev).upper()}
+    except Exception:
+        return {'id': vuln_id, 'summary': '', 'aliases': [], 'severity': ''}
+
+
+def _norm_osv_sev(raw_sev: str, default: str = 'HIGH') -> str:
+    s = (raw_sev or '').upper()
+    if 'CRIT' in s:
+        return 'CRITICAL'
+    if 'HIGH' in s:
+        return 'HIGH'
+    if 'MOD' in s or 'MED' in s:
+        return 'MED'
+    if 'LOW' in s:
+        return 'INFO'
+    # Handle CVSS v3/v4 vector string heuristically if no text severity
+    if s.startswith('CVSS:'):
+        if '/AV:N/' in s and ('/C:H/' in s or '/I:H/' in s):
+            return 'HIGH'
+        return 'MED'
+    return default
+
+
+def parse_apt_upgradable(raw_out: str) -> dict:
+    """Parse `apt list --upgradable` into {pkg_name: {installed, candidate, security, suites}}."""
+    out = {}
+    pat = re.compile(r'^([^/\s]+)/(\S+)\s+(\S+)\s+(\S+)\s+\[upgradable from:\s+([^\]]+)\]')
+    for ln in (raw_out or '').splitlines():
+        m = pat.match(ln.strip())
+        if not m:
+            continue
+        pkg, suites, cand, arch, inst = m.groups()
+        out[pkg] = {
+            'pkg': pkg,
+            'suites': suites,
+            'candidate': cand,
+            'arch': arch,
+            'installed': inst,
+            'security': ('security' in suites.lower()),
+        }
+    return out
+
+
+def _check_apt_security_and_pro() -> tuple:
+    upgradable = {}
+    if shutil.which('apt'):
+        rc, out, _ = run_cmd(['apt', 'list', '--upgradable'], timeout=8.0)
+        if rc == 0:
+            upgradable = parse_apt_upgradable(out)
+    pro_attached = None
+    if shutil.which('pro'):
+        rc_p, out_p, _ = run_cmd(['pro', 'status'], timeout=5.0)
+        if rc_p == 0:
+            low = out_p.lower()
+            if 'not attached' in low:
+                pro_attached = False
+            elif 'attached' in low or 'enabled' in low:
+                pro_attached = True
+    return upgradable, pro_attached
+
+
+def _check_local_hygiene(telemetry: dict) -> list:
+    """Local read-only security hygiene checks (AI/MCP, npm, Tailscale SSH, Docker tags, Nextcloud KEV)."""
+    findings = []
+    pkgs = telemetry['packages']
+    by_eco = {}
+    for p in pkgs:
+        by_eco.setdefault(p['ecosystem'], []).append(p)
+
+    # 1. npm supply-chain cooldown (~/.npmrc min-release-age)
+    if shutil.which('npm') or by_eco.get('npm'):
+        npmrc = Path.home() / '.npmrc'
+        has_cooldown = False
+        if npmrc.is_file():
+            try:
+                txt = npmrc.read_text(encoding='utf-8', errors='ignore').lower()
+                has_cooldown = ('min-release-age' in txt or 'before=' in txt)
+            except OSError:
+                pass
+        if not has_cooldown:
+            findings.append({
+                'severity': 'INFO',
+                'source': 'ai-npm',
+                'title': 'npm missing min-release-age',
+                'component': '~/.npmrc',
+                'installed': 'unset',
+                'fixed': 'min-release-age=7',
+                'action_short': 'set ~/.npmrc',
+                'advisories': ['SUPPLY-CHAIN'],
+                'summary': 'No npm release-age cooldown configured. Setting min-release-age blocks freshly dropped malicious npm packages (e.g. Shai-Hulud / AI Hulud worms) before registry takedown.',
+                'remediation': 'echo "min-release-age=7" >> ~/.npmrc',
+                'reference': 'https://docs.npmjs.com/cli/v10/using-npm/config',
+            })
+
+    # 2. AI Agent / MCP config hygiene (unpinned npx/uvx stdio servers, loose perms, backup files)
+    mcp_candidates = [
+        Path.home() / '.gemini' / 'config' / 'mcp_config.json',
+        Path.home() / '.claude.json',
+        Path.home() / '.cursor' / 'mcp.json',
+    ]
+    checked_dirs = set()
+    unpinned_mcp = []
+    loose_perms = []
+    stray_backups = []
+    remote_mcp_count = 0
+
+    for cfg in mcp_candidates:
+        if not cfg.exists():
+            continue
+        try:
+            real = cfg.resolve()
+            st = real.stat()
+            if st.st_mode & 0o077:
+                loose_perms.append(f'{real} ({oct(st.st_mode & 0o777)})')
+            parent = real.parent
+            if parent not in checked_dirs:
+                checked_dirs.add(parent)
+                for sib in parent.iterdir():
+                    if real.name in sib.name and sib.name != real.name and (sib.name.startswith('#') or sib.name.endswith(('~', '.bak', '.old'))):
+                        stray_backups.append(str(sib))
+            data = json.loads(real.read_text(encoding='utf-8', errors='ignore'))
+            servers = data.get('mcpServers') or {}
+            for sname, scfg in servers.items():
+                if not isinstance(scfg, dict):
+                    continue
+                if scfg.get('serverUrl') or scfg.get('url'):
+                    remote_mcp_count += 1
+                cmd = str(scfg.get('command') or '')
+                args = [str(a) for a in (scfg.get('args') or [])]
+                if os.path.basename(cmd) in ('npx', 'uvx', 'bunx', 'pnpx'):
+                    pkg_arg = next((a for a in args if not a.startswith('-')), '')
+                    if pkg_arg and ('@' not in pkg_arg[1:] and '==' not in pkg_arg):
+                        unpinned_mcp.append(f'{sname} ({cmd} {pkg_arg})')
+        except Exception:
+            continue
+
+    if unpinned_mcp:
+        findings.append({
+            'severity': 'HIGH',
+            'source': 'ai-mcp',
+            'title': f'Unpinned MCP launcher ({len(unpinned_mcp)})',
+            'component': ', '.join(unpinned_mcp[:3]),
+            'installed': 'floating npx/uvx',
+            'fixed': 'pinned @version',
+            'action_short': 'pin MCP pkg',
+            'advisories': ['AI-SUPPLY-CHAIN'],
+            'summary': f'MCP server(s) execute floating registry packages on agent startup: {", ".join(unpinned_mcp)}. Pin exact versions to prevent silent supply-chain hijacks.',
+            'remediation': 'Pin exact versions (e.g. pkg@1.2.3 or pkg==1.2.3) in mcp_config.json.',
+            'reference': 'https://modelcontextprotocol.io/specification',
+        })
+    if loose_perms:
+        findings.append({
+            'severity': 'MED',
+            'source': 'ai-mcp',
+            'title': 'MCP config broad permissions',
+            'component': ', '.join(loose_perms[:2]),
+            'installed': 'group/world readable',
+            'fixed': 'chmod 600',
+            'action_short': 'chmod 600',
+            'advisories': ['CRED-HYGIENE'],
+            'summary': f'AI MCP configuration file(s) may contain OAuth/API secrets with broad permissions: {", ".join(loose_perms)}.',
+            'remediation': 'chmod 600 on all MCP config files.',
+            'reference': '',
+        })
+    if stray_backups:
+        findings.append({
+            'severity': 'INFO',
+            'source': 'ai-mcp',
+            'title': f'Stray MCP backup files ({len(stray_backups)})',
+            'component': ', '.join(Path(b).name for b in stray_backups[:3]),
+            'installed': f'{len(stray_backups)} backup(s)',
+            'fixed': 'removed',
+            'action_short': 'clean backups',
+            'advisories': ['CRED-HYGIENE'],
+            'summary': f'Editor autosave/backup copies exist beside MCP credentials: {", ".join(stray_backups)}.',
+            'remediation': 'rm -f ' + ' '.join(f'"{b}"' for b in stray_backups),
+            'reference': '',
+        })
+
+    # 3. Tailscale SSH exposure check
+    if shutil.which('tailscale'):
+        rc_t, out_t, _ = run_cmd(['tailscale', 'debug', 'prefs'], timeout=3.0)
+        if rc_t == 0 and '"RunSSH": true' in out_t:
+            ts_pkg = next((p for p in by_eco.get('runtime', []) if p['name'] == 'tailscale'), None)
+            ts_ver = ts_pkg['version'] if ts_pkg else 'installed'
+            findings.append({
+                'severity': 'INFO',
+                'source': 'tailscale',
+                'title': 'Tailscale SSH enabled',
+                'component': 'tailscale',
+                'installed': ts_ver,
+                'fixed': 'ACL-restricted',
+                'action_short': 'review ACLs',
+                'advisories': ['TAILSCALE-SSH'],
+                'summary': 'Tailscale SSH (RunSSH: true) is active on this host. Ensure Tailscale ACL ssh rules restrict root/user login strictly to trusted admin devices (especially if sharing services with friends).',
+                'remediation': 'Audit Tailscale Admin Console -> Access Controls -> ssh rules.',
+                'reference': 'https://tailscale.com/kb/1193/tailscale-ssh',
+            })
+
+    # 4. Docker floating tags (:latest / single major tag) & Nextcloud richdocumentscode check (CVE-2026-110447 CISA KEV)
+    floating_ctrs = []
+    has_nextcloud = False
+    for p in by_eco.get('docker', []):
+        if p['scope'] != 'direct':
+            continue
+        if 'nextcloud' in p['name'].lower() and 'container://nextcloud' == p['location']:
+            has_nextcloud = True
+        if p['version'] in ('latest', '1', '2', '3', '9', 'unknown'):
+            floating_ctrs.append(f'{p["name"]}:{p["version"]}')
+    if floating_ctrs:
+        findings.append({
+            'severity': 'INFO',
+            'source': 'docker',
+            'title': f'Floating container tags ({len(floating_ctrs)})',
+            'component': ', '.join(floating_ctrs[:3]),
+            'installed': f'{len(floating_ctrs)} unpinned',
+            'fixed': 'pinned version',
+            'action_short': 'check dockver',
+            'advisories': ['IMAGE-PINNING'],
+            'summary': f'Running container(s) without exact OCI version labels (floating tag): {", ".join(floating_ctrs)}. Pin semantic tags or verify regularly with dockver.',
+            'remediation': 'Run dockver to inspect digests and consider pinning explicit release tags.',
+            'reference': '',
+        })
+    if has_nextcloud and shutil.which('docker'):
+        rc_nc, out_nc, _ = run_cmd(['docker', 'exec', '-u', 'www-data', 'nextcloud', 'php', 'occ', 'app:list'], timeout=6.0)
+        if rc_nc == 0 and 'richdocumentscode:' in out_nc:
+            m_rc = re.search(r'richdocumentscode:\s*(\S+)', out_nc)
+            rc_ver = m_rc.group(1) if m_rc else 'installed'
+            findings.append({
+                'severity': 'CRITICAL',
+                'source': 'docker',
+                'title': 'Nextcloud richdocumentscode installed',
+                'component': 'nextcloud/richdocumentscode',
+                'installed': rc_ver,
+                'fixed': '>= 26.4.303',
+                'action_short': 'patch/disable',
+                'advisories': ['CVE-2026-110447'],
+                'summary': 'Collabora Built-in CODE Server (richdocumentscode) is enabled; versions < 26.4.303 suffer pre-auth RCE (CISA KEV CVE-2026-110447). Verify version >= 26.4.303 or disable if unused.',
+                'remediation': 'docker exec -u www-data nextcloud php occ app:update richdocumentscode',
+                'reference': 'https://nvd.nist.gov/vuln/detail/CVE-2026-110447',
+            })
+
+    return findings
+
+
+def _certifi_uses_system_ca() -> bool:
+    try:
+        import certifi  # type: ignore
+        p = Path(certifi.where())
+        if '/etc/ssl/certs/' in str(p.resolve()):
+            return 'emsign' not in p.read_text(encoding='utf-8', errors='ignore').lower()
+    except Exception:
+        pass
+    return False
+
+
+def run_security_audit(telemetry: dict, offline: bool = False) -> dict:
+    """Run live OSV.dev + APT security + Ubuntu Pro ESM + AI/supply-chain hygiene audit."""
+    t0 = time.monotonic()
+    scanned_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    os_info = telemetry['os']
+    pkgs = telemetry['packages']
+    distro_id = (os_info.get('id') or '').lower()
+    distro_ver = os_info.get('version') or ''
+
+    # Run local checks concurrently with OSV queries
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        fut_apt = ex.submit(_check_apt_security_and_pro)
+        fut_hyg = ex.submit(_check_local_hygiene, telemetry)
+        upgradable, pro_attached = fut_apt.result()
+        hygiene_findings = fut_hyg.result()
+
+    findings = []
+    osv_status = 'skipped (offline)' if offline else 'ok'
+    osv_query_count = 0
+    suppressed_notes = []
+
+    # Map apt binary -> source package from telemetry
+    apt_bin_to_src = {p['name']: p['source'] for p in pkgs if p['ecosystem'] == 'apt'}
+    apt_bin_to_cat = {p['name']: p['category'] for p in pkgs if p['ecosystem'] == 'apt'}
+
+    # 1. Pending APT *-security updates (rolled up cleanly by source package!)
+    sec_by_src = OrderedDict()
+    for bin_name, up in upgradable.items():
+        if not up['security']:
+            continue
+        src = apt_bin_to_src.get(bin_name, bin_name)
+        ent = sec_by_src.setdefault(src, {
+            'source': src,
+            'pkgs': [],
+            'installed': up['installed'],
+            'candidate': up['candidate'],
+            'categories': set(),
+        })
+        ent['pkgs'].append(bin_name)
+        ent['categories'].add(apt_bin_to_cat.get(bin_name, classify_category(bin_name, '', 'apt')))
+
+    # 2. Live OSV.dev Batch Scan (npm, direct pip, lockfiles, unique Ubuntu/Debian source pkgs)
+    osv_apt_usns = {}   # (src, ver) -> set(USN/DSA IDs)
+    osv_direct_hits = []  # (pkg, [vuln_ids])
+
+    if not offline:
+        queries = []
+        q_meta = []
+
+        # Direct npm, direct pypi, and lockfile packages via PURL
+        for p in pkgs:
+            if p['ecosystem'] in ('npm', 'cargo') or (p['ecosystem'] == 'pypi' and p['scope'] == 'direct'):
+                queries.append({'package': {'purl': p['purl']}})
+                q_meta.append(('direct', p))
+            elif p['ecosystem'] == 'lockfile' and p['source'] in ('npm', 'pypi', 'go'):
+                eco_map = {'npm': 'npm', 'pypi': 'PyPI', 'go': 'Go'}
+                queries.append({'package': {'name': p['name'], 'ecosystem': eco_map[p['source']]}, 'version': p['version']})
+                q_meta.append(('direct', p))
+
+        # Deduplicated Ubuntu/Debian source packages queried with proper distro ecosystem
+        osv_distro_eco = None
+        if distro_id == 'ubuntu' and distro_ver:
+            osv_distro_eco = f'Ubuntu:{distro_ver}'
+        elif distro_id == 'debian' and distro_ver:
+            osv_distro_eco = f'Debian:{distro_ver}'
+
+        if osv_distro_eco:
+            seen_src = set()
+            for p in pkgs:
+                if p['ecosystem'] != 'apt':
+                    continue
+                key = (p['source'], p['version'])
+                if key in seen_src:
+                    continue
+                seen_src.add(key)
+                queries.append({'package': {'name': p['source'], 'ecosystem': osv_distro_eco}, 'version': p['version']})
+                q_meta.append(('distro-src', p))
+
+        osv_query_count = len(queries)
+        CHUNK = 250
+        try:
+            for i in range(0, len(queries), CHUNK):
+                res = _osv_querybatch(queries[i:i + CHUNK], timeout=15.0)
+                for (kind, p), item in zip(q_meta[i:i + CHUNK], res):
+                    vids = [v['id'] for v in (item.get('vulns') or []) if v.get('id')]
+                    if not vids:
+                        continue
+                    if kind == 'direct':
+                        osv_direct_hits.append((p, vids))
+                    else:
+                        official = [v for v in vids if v.startswith(('USN-', 'DSA-', 'DLA-'))]
+                        if official:
+                            osv_apt_usns.setdefault(p['source'], {'pkg': p, 'usns': set()})['usns'].update(official)
+        except Exception as exc:
+            osv_status = f'offline/error ({type(exc).__name__})'
+
+    # Fetch OSV metadata concurrently for direct hits + sample top USNs (cap at 30 requests for speed)
+    vuln_ids_to_fetch = OrderedDict()
+    for _, vids in osv_direct_hits:
+        for vid in vids[:5]:
+            vuln_ids_to_fetch[vid] = True
+    for src, ent in osv_apt_usns.items():
+        for vid in sorted(ent['usns'], reverse=True)[:2]:
+            if len(vuln_ids_to_fetch) < 35:
+                vuln_ids_to_fetch[vid] = True
+
+    vuln_details = {}
+    if vuln_ids_to_fetch and osv_status == 'ok':
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            for d in ex.map(_osv_fetch_vuln, list(vuln_ids_to_fetch.keys())):
+                vuln_details[d['id']] = d
+
+    # Build findings from pending APT security upgrades (enriched with OSV USN IDs!)
+    high_cats = {'network', 'crypto', 'container', 'runtime', 'web', 'database', 'system'}
+    for src, ent in sec_by_src.items():
+        usns = sorted((osv_apt_usns.get(src) or {}).get('usns', set()), reverse=True)
+        sev = 'HIGH' if (ent['categories'] & high_cats) else 'MED'
+        n_bins = len(ent['pkgs'])
+        det_sum = ''
+        for u in usns:
+            if vuln_details.get(u, {}).get('summary'):
+                det_sum = vuln_details[u]['summary']
+                break
+        if not det_sum:
+            det_sum = f'Official {distro_id or "OS"} security update available covering {n_bins} binary package(s): {", ".join(sorted(ent["pkgs"])[:6])}.'
+        ref = f'https://osv.dev/vulnerability/{usns[0]}' if usns else (f'https://ubuntu.com/security/notices' if distro_id == 'ubuntu' else '')
+        findings.append({
+            'severity': sev,
+            'source': 'apt-sec',
+            'title': f'{src} ({n_bins} pkg{"s" if n_bins != 1 else ""})',
+            'component': src,
+            'installed': ent['installed'],
+            'fixed': ent['candidate'],
+            'action_short': 'apt upgrade',
+            'advisories': usns[:8] or ['APT-SECURITY'],
+            'summary': det_sum,
+            'remediation': 'sudo apt update && sudo apt upgrade',
+            'reference': ref,
+        })
+
+    # Build findings from OSV direct hits (npm / user pip / lockfiles)
+    for p, vids in osv_direct_hits:
+        top_sev = 'MED'
+        aliases = []
+        summaries = []
+        for vid in vids[:5]:
+            vd = vuln_details.get(vid, {})
+            sv = _norm_osv_sev(vd.get('severity', ''), 'HIGH')
+            if SEV_RANK.get(sv, 9) < SEV_RANK.get(top_sev, 9):
+                top_sev = sv
+            aliases.append(vid)
+            for al in (vd.get('aliases') or [])[:2]:
+                if al not in aliases:
+                    aliases.append(al)
+            if vd.get('summary') and len(summaries) < 2:
+                summaries.append(vd['summary'])
+        upd_cmd = f'npm update -g {p["name"]}' if p['ecosystem'] == 'npm' else (f'pip install --upgrade {p["name"]}' if p['ecosystem'] == 'pypi' else f'Upgrade {p["name"]} in lockfile')
+        findings.append({
+            'severity': top_sev,
+            'source': f'osv-{p["ecosystem"]}',
+            'title': f'{p["name"]} ({len(vids)} vuln{"s" if len(vids) != 1 else ""})',
+            'component': p['name'],
+            'installed': p['version'],
+            'fixed': 'latest patched',
+            'action_short': 'upgrade pkg',
+            'advisories': aliases[:8],
+            'summary': ' · '.join(summaries) if summaries else f'OSV.dev matched {len(vids)} advisories for {p["purl"]}.',
+            'remediation': upd_cmd,
+            'reference': f'https://osv.dev/vulnerability/{vids[0]}',
+        })
+
+    # Remaining Ubuntu/Debian USNs NOT in standard apt upgradable (typically Universe ESM-Apps when Ubuntu Pro is detached)
+    esm_pkgs = []
+    esm_usns = []
+    for src, ent in sorted(osv_apt_usns.items()):
+        if src in sec_by_src:
+            continue
+        esm_pkgs.append(f'{src}@{ent["pkg"]["version"]}')
+        esm_usns.extend(sorted(ent['usns'], reverse=True)[:2])
+
+    if esm_pkgs:
+        is_esm_gap = (distro_id == 'ubuntu' and pro_attached is False)
+        findings.append({
+            'severity': 'MED',
+            'source': 'esm-apps' if is_esm_gap else 'osv-apt',
+            'title': f'{"Ubuntu Pro ESM" if is_esm_gap else "Distro USNs"} ({len(esm_pkgs)} pkgs)',
+            'component': ', '.join(p.split('@')[0] for p in esm_pkgs[:6]) + (f' +{len(esm_pkgs) - 6}' if len(esm_pkgs) > 6 else ''),
+            'installed': f'{len(esm_pkgs)} pkg(s)',
+            'fixed': 'esm-apps' if is_esm_gap else 'patched release',
+            'action_short': 'pro attach' if is_esm_gap else 'check USNs',
+            'advisories': sorted(set(esm_usns), reverse=True)[:10],
+            'summary': (
+                f'Ubuntu Pro is not attached; {len(esm_pkgs)} Universe source package(s) ({", ".join(p.split("@")[0] for p in esm_pkgs[:8])}) '
+                f'have official USNs gated behind free personal esm-apps.'
+                if is_esm_gap else
+                f'{len(esm_pkgs)} distro source package(s) matched official advisories: {", ".join(esm_pkgs[:6])}.'
+            ),
+            'remediation': 'sudo pro attach <token>  # Free for up to 5 personal machines at ubuntu.com/pro' if is_esm_gap else 'sudo apt update && sudo apt full-upgrade',
+            'reference': 'https://ubuntu.com/pro' if is_esm_gap else (f'https://osv.dev/vulnerability/{esm_usns[0]}' if esm_usns else ''),
+        })
+
+    # Smart false-positive transparency note for distro-packaged certifi
+    if _certifi_uses_system_ca():
+        suppressed_notes.append('python3-certifi uses /etc/ssl/certs/ca-certificates.crt (no emSign CA; CVE-2026-144304 mitigated)')
+
+    findings.extend(hygiene_findings)
+
+    # Always include clean PASS summary rows for clean ecosystems so user sees what was verified
+    if osv_status == 'ok' and not osv_direct_hits:
+        n_npm = sum(1 for p in pkgs if p['ecosystem'] == 'npm')
+        n_pip = sum(1 for p in pkgs if p['ecosystem'] == 'pypi' and p['scope'] == 'direct')
+        findings.append({
+            'severity': 'PASS',
+            'source': 'osv-direct',
+            'title': f'npm ({n_npm}) & direct pip ({n_pip}) clean',
+            'component': 'npm + user pip',
+            'installed': f'{n_npm + n_pip} checked',
+            'fixed': '0 vulns',
+            'action_short': 'verified',
+            'advisories': ['OSV-CLEAN'],
+            'summary': f'0 OSV.dev vulnerabilities matched across {n_npm} global npm and {n_pip} direct pip packages.' + (f' ({"; ".join(suppressed_notes)})' if suppressed_notes else ''),
+            'remediation': 'No action needed.',
+            'reference': 'https://osv.dev',
+        })
+    if not sec_by_src and shutil.which('apt'):
+        findings.append({
+            'severity': 'PASS',
+            'source': 'apt-sec',
+            'title': 'No pending apt security upgrades',
+            'component': 'apt',
+            'installed': 'up to date',
+            'fixed': '-',
+            'action_short': 'verified',
+            'advisories': ['APT-CLEAN'],
+            'summary': 'apt list --upgradable reported 0 pending *-security packages.',
+            'remediation': 'No action needed.',
+            'reference': '',
+        })
+
+    findings.sort(key=lambda f: (SEV_RANK.get(f['severity'], 9), f['source'], f['title'].lower()))
+    counts = {k: 0 for k in ('CRITICAL', 'HIGH', 'MED', 'INFO', 'PASS')}
+    for f in findings:
+        counts[f['severity']] = counts.get(f['severity'], 0) + 1
+
+    return {
+        'host': os_info['host'],
+        'os': os_info,
+        'scanned_at': scanned_at,
+        'elapsed_s': round(time.monotonic() - t0, 2),
+        'osv_status': osv_status,
+        'osv_queries': osv_query_count,
+        'pro_attached': pro_attached,
+        'suppressed': suppressed_notes,
+        'counts': counts,
+        'findings': findings,
+    }
+
+
+################################################################################
+# ncrush Layout & Rendering (L0 Overview, L1 Focus/Audit, L2 Export/Finding)
 ################################################################################
 
 def compute_layout(term_cols: int) -> dict:
@@ -1404,6 +2026,7 @@ def build_overview_entries(
 
     if interactive:
         entries.append(('all_pkgs', telemetry['packages'], {}))
+        entries.append(('audit', None, {}))
         entries.append(('export', pkgs, {}))
     return entries
 
@@ -1417,6 +2040,7 @@ def render_overview_card(
     cursor_idx: int = 0,
     interactive: bool = False,
     export_target: Path = None,
+    last_audit: dict = None,
     indent: str = '  ',
 ):
     if collapsed is None:
@@ -1457,8 +2081,9 @@ def render_overview_card(
     lines.append(render_grid_row(hdr_cells, widths, aligns, DARK_GRAY, indent))
     lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
 
-    grid_entries = [e for e in entries if e[0] not in ('all_pkgs', 'export')]
+    grid_entries = [e for e in entries if e[0] not in ('all_pkgs', 'audit', 'export')]
     all_entry = next((e for e in entries if e[0] == 'all_pkgs'), None)
+    audit_entry = next((e for e in entries if e[0] == 'audit'), None)
     export_entry = next((e for e in entries if e[0] == 'export'), None)
 
     if not grid_entries:
@@ -1521,8 +2146,36 @@ def render_overview_card(
         )
         lines.append(render_full_span_row(all_line, inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_all_sel else '')))
 
-        # Anchored action 2: Export .sbom CSV
-        exp_idx = len(grid_entries) + 1
+        # Anchored action 2: Security Audit (OSV + APT + AI/Supply-Chain Hygiene)
+        aud_idx = len(grid_entries) + 1
+        is_aud_sel = (cursor_idx == aud_idx)
+        if is_aud_sel:
+            sel_line_idx = len(lines)
+            selected_entry = audit_entry
+        aud_ptr = f'{CYAN}{BOLD}❯{RESET} ' if is_aud_sel else '  '
+        if last_audit:
+            c = last_audit['counts']
+            bad = c['CRITICAL'] + c['HIGH']
+            aud_col = RED if bad else (YELLOW if c['MED'] else GREEN)
+            aud_stat = (
+                f'{RED}{c["CRITICAL"]} crit{RESET} · ' if c['CRITICAL'] else ''
+            ) + (
+                f'{RED if c["HIGH"] else GRAY}{c["HIGH"]} high{RESET} · '
+                f'{YELLOW if c["MED"] else GRAY}{c["MED"]} med{RESET} · '
+                f'{CYAN}{c["INFO"]} info{RESET}'
+            )
+            aud_hint = f'  {CYAN}[Enter: View Report]{RESET}' if is_aud_sel else ''
+            aud_line = f'{aud_ptr}{aud_col}{BOLD}[s] Security Audit{RESET}  ({aud_stat}){aud_hint}'
+        else:
+            aud_hint = f'  {CYAN}[Enter / s: Run Live Scan]{RESET}' if is_aud_sel else ''
+            aud_line = (
+                f'{aud_ptr}{MAGENTA}{BOLD}[s] Security Audit{RESET}  '
+                f'{GRAY}(OSV.dev + APT security + AI/MCP & supply-chain checks){RESET}{aud_hint}'
+            )
+        lines.append(render_full_span_row(aud_line, inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_aud_sel else '')))
+
+        # Anchored action 3: Export .sbom CSV
+        exp_idx = len(grid_entries) + 2
         is_exp_sel = (cursor_idx == exp_idx)
         if is_exp_sel:
             sel_line_idx = len(lines)
@@ -1572,6 +2225,15 @@ def render_overview_card(
                 ))
                 lines.append(render_full_span_row(
                     f'{GRAY}Controls:{RESET} {CYAN}[Enter / a: Open All · /: Live Search · m: Direct/All · b: Back]{RESET}',
+                    inner_w, DARK_GRAY, indent
+                ))
+            elif etype == 'audit':
+                lines.append(render_full_span_row(
+                    f'{GRAY}Checks:{RESET} {WHITE}Live OSV.dev batch CVEs + APT *-security + Ubuntu ESM + AI/MCP & npm hygiene{RESET}',
+                    inner_w, DARK_GRAY, indent
+                ))
+                lines.append(render_full_span_row(
+                    f'{GRAY}Action:{RESET} {CYAN}[Enter / s: Run or View Security Audit · e (inside): Export CSV Report]{RESET}',
                     inner_w, DARK_GRAY, indent
                 ))
             elif etype == 'export':
@@ -1837,6 +2499,195 @@ def render_export_checkpoint_view(
 # Interactive TUI Loop (L0 Overview -> L1 Focus -> L2 Export Checkpoint)
 ################################################################################
 
+def sev_badge(sev: str) -> str:
+    s = (sev or 'INFO').upper()
+    if s == 'CRITICAL': return f'{RED}{BOLD}■ CRIT{RESET}'
+    if s == 'HIGH':     return f'{RED}■ HIGH{RESET}'
+    if s == 'MED':      return f'{YELLOW}■ MED{RESET}'
+    if s == 'PASS':     return f'{GREEN}■ OK{RESET}'
+    return f'{CYAN}■ INFO{RESET}'
+
+
+def compute_audit_layout(inner_w: int) -> dict:
+    avail = inner_w - 14
+    w_sev = 8
+    w_src = 10
+    w_act = 14
+    rem = max(34, avail - w_sev - w_src - w_act)
+    w_find = max(20, int(rem * 0.56))
+    w_ver = rem - w_find
+    widths = [w_find, w_sev, w_src, w_ver, w_act]
+    return {
+        'headers': ['FINDING', 'SEV', 'SOURCE', 'VERSION / SCOPE', 'ACTION'],
+        'aligns':  ['left', 'left', 'left', 'left', 'left'],
+        'widths':  widths,
+        'inner_w': inner_w,
+    }
+
+
+def render_security_audit_view(
+    audit: dict,
+    layout: dict,
+    sub_idx: int = 0,
+    interactive: bool = True,
+    status_msg=None,
+    indent: str = '  ',
+):
+    inner_w = layout['inner_w']
+    al = compute_audit_layout(inner_w)
+    widths = al['widths']
+    aligns = al['aligns']
+    findings = audit.get('findings') or []
+    counts = audit.get('counts') or {}
+    lines = []
+    sel_line_idx = 0
+
+    sev_parts = []
+    if counts.get('CRITICAL'):
+        sev_parts.append(f'{RED}{BOLD}{counts["CRITICAL"]} CRIT{RESET}')
+    sev_parts.append(f'{RED if counts.get("HIGH") else GREEN}{counts.get("HIGH", 0)} HIGH{RESET}')
+    sev_parts.append(f'{YELLOW if counts.get("MED") else GRAY}{counts.get("MED", 0)} MED{RESET}')
+    sev_parts.append(f'{CYAN}{counts.get("INFO", 0)} INFO{RESET}')
+    osv_tag = f'{GREEN}OSV:{audit["osv_queries"]}{RESET}' if audit.get('osv_status') == 'ok' else f'{YELLOW}OSV:{audit.get("osv_status")}{RESET}'
+
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{WHITE}SECURITY AUDIT{RESET} {GRAY}— {audit["host"]} · '
+        + f' {DARK_GRAY}·{RESET} '.join(sev_parts)
+        + f'  {DARK_GRAY}│{RESET}  {osv_tag} {GRAY}({audit["elapsed_s"]}s){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], widths, '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_grid_row([f'{BOLD}{WHITE}{h}{RESET}' for h in al['headers']], widths, aligns, DARK_GRAY, indent))
+    lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
+
+    entries = ([('back', None)] if interactive else []) + [('finding', f) for f in findings] + ([('export_audit', audit)] if interactive else [])
+    sub_idx = max(0, min(sub_idx, len(entries) - 1)) if entries else 0
+    selected_obj = None
+
+    if interactive:
+        is_back = (sub_idx == 0)
+        if is_back:
+            sel_line_idx = len(lines)
+            selected_obj = ('back', None)
+        b_ptr = f'{CYAN}{BOLD}❯{RESET} ' if is_back else '  '
+        lines.append(render_grid_row(
+            [f'{b_ptr}{CYAN}{BOLD}..{RESET}', f'{GRAY}Back to Overview{RESET}', '', '', ''],
+            widths, aligns, DARK_GRAY, indent, selected=is_back
+        ))
+
+    offset = 1 if interactive else 0
+    for idx, f in enumerate(findings):
+        e_idx = idx + offset
+        is_sel = (interactive and e_idx == sub_idx)
+        if is_sel:
+            sel_line_idx = len(lines)
+            selected_obj = ('finding', f)
+        ptr = f'{CYAN}{BOLD}❯{RESET} ' if is_sel else ('  ' if interactive else '')
+        tcol = RED if f['severity'] in ('CRITICAL', 'HIGH') else (YELLOW if f['severity'] == 'MED' else (GREEN if f['severity'] == 'PASS' else WHITE))
+        ver_disp = f'{f["installed"]} -> {f["fixed"]}' if (f.get('fixed') and f['fixed'] not in ('-', '0 vulns', f['installed'])) else f.get('installed', '-')
+        lines.append(render_grid_row(
+            [
+                f'{ptr}{tcol}{BOLD if is_sel else ""}{f["title"]}{RESET}',
+                sev_badge(f['severity']),
+                f'{GRAY}{f["source"]}{RESET}',
+                f'{WHITE if f["severity"] in ("CRITICAL", "HIGH") else GRAY}{ver_disp}{RESET}',
+                f'{CYAN if f["severity"] != "PASS" else GREEN}{f.get("action_short", "-")}{RESET}',
+            ],
+            widths, aligns, DARK_GRAY, indent, selected=is_sel
+        ))
+
+    lines.append(render_junction_line(widths, [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+
+    if interactive:
+        is_exp = (sub_idx == len(entries) - 1)
+        if is_exp:
+            sel_line_idx = len(lines)
+            selected_obj = ('export_audit', audit)
+        ptr = f'{CYAN}{BOLD}❯{RESET} ' if is_exp else '  '
+        out_name = default_audit_path(audit['os']).name
+        lines.append(render_full_span_row(
+            f'{ptr}{YELLOW}{BOLD}[e] Export Security Report CSV{RESET}  '
+            f'{GRAY}({len(findings)} findings -> {WHITE}{out_name}{GRAY})  {CYAN}[r: Re-run Scan]{RESET}',
+            inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_exp else '')
+        ))
+
+        if status_msg:
+            ok, msg = status_msg
+            lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+            lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}■ {msg}{RESET}', inner_w, DARK_GRAY, indent))
+
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        if selected_obj and selected_obj[0] == 'back':
+            lines.append(render_full_span_row(f'{GRAY}Navigation:{RESET} {WHITE}Return to L0 SBOM Overview{RESET}', inner_w, DARK_GRAY, indent))
+            lines.append(render_full_span_row(f'{GRAY}Shortcuts:{RESET}  {CYAN}[Enter / b / Esc / ←: Back · r: Re-run Scan · e: Export CSV]{RESET}', inner_w, DARK_GRAY, indent))
+        elif selected_obj and selected_obj[0] == 'finding':
+            f = selected_obj[1]
+            advs = ', '.join((f.get('advisories') or [])[:5]) or '-'
+            lines.append(render_full_span_row(f'{GRAY}Advisories:{RESET} {YELLOW}{advs}{RESET}   {GRAY}Fix:{RESET} {GREEN}{f["remediation"]}{RESET}', inner_w, DARK_GRAY, indent))
+            lines.append(render_full_span_row(f'{GRAY}Summary:{RESET}    {WHITE}{f["summary"]}{RESET}   {CYAN}[Enter: Details]{RESET}', inner_w, DARK_GRAY, indent))
+        else:
+            lines.append(render_full_span_row(f'{GRAY}Export:{RESET}     Write all {WHITE}{len(findings)}{RESET} audit findings to RFC 4180 CSV', inner_w, DARK_GRAY, indent))
+            lines.append(render_full_span_row(f'{GRAY}Keys:{RESET}       {CYAN}[Enter / e: Export CSV · r: Rescan · b/Esc: Back]{RESET}', inner_w, DARK_GRAY, indent))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    else:
+        for f in findings:
+            if f['severity'] in ('CRITICAL', 'HIGH', 'MED'):
+                lines.append(render_full_span_row(
+                    f'  {sev_badge(f["severity"])} {WHITE}{f["title"]}:{RESET} {GRAY}{f["remediation"]}{RESET}',
+                    inner_w, DARK_GRAY, indent
+                ))
+        if audit.get('suppressed'):
+            lines.append(render_full_span_row(f'{GRAY}Note: {audit["suppressed"][0]}{RESET}', inner_w, DARK_GRAY, indent))
+        lines.append(render_full_span_row(
+            f'{BOLD}{WHITE}Export:{RESET} {GRAY}run {CYAN}nbom --scan -e audit.csv{GRAY} (or press {CYAN}s{GRAY} interactively){RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
+
+    return lines, sel_line_idx, entries
+
+
+def render_finding_detail_view(f: dict, layout: dict, indent: str = '  '):
+    inner_w = layout['inner_w']
+    lines = []
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{sev_badge(f["severity"])}  {BOLD}{WHITE}{f["title"]}{RESET}  {DARK_GRAY}│{RESET}  {GRAY}{f["source"]}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+
+    wrap_w = max(44, inner_w - 18)
+    meta_rows = [
+        ('Component',  f'{WHITE}{f["component"]}{RESET}'),
+        ('Installed',  f'{YELLOW if f["severity"] in ("CRITICAL", "HIGH", "MED") else WHITE}{f["installed"]}{RESET}'),
+        ('Fixed / Goal', f'{GREEN}{f["fixed"]}{RESET}'),
+        ('Advisories', f'{CYAN}{", ".join(f.get("advisories") or ["-"])}{RESET}'),
+    ]
+    if f.get('reference'):
+        meta_rows.append(('Reference', f'{BLUE}{f["reference"]}{RESET}'))
+    for lbl, val in meta_rows:
+        lines.append(render_full_span_row(f'{GRAY}{lbl + ":":<14}{RESET}{val}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    for i, sln in enumerate(textwrap.wrap(f.get('summary') or '-', width=wrap_w)):
+        pfx = f'{GRAY}{"Summary:":<14}{RESET}' if i == 0 else ' ' * 14
+        lines.append(render_full_span_row(f'{pfx}{WHITE}{sln}{RESET}', inner_w, DARK_GRAY, indent))
+    for i, rln in enumerate(textwrap.wrap(f.get('remediation') or '-', width=wrap_w)):
+        pfx = f'{GRAY}{"Remediation:":<14}{RESET}' if i == 0 else ' ' * 14
+        lines.append(render_full_span_row(f'{pfx}{GREEN}{BOLD if i == 0 else ""}{rln}{RESET}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    sel_line_idx = len(lines)
+    lines.append(render_full_span_row(
+        f'{CYAN}{BOLD}❯ [ Enter / b / Esc: Back to Security Audit ]{RESET}',
+        inner_w, DARK_GRAY, indent, bg=BG_SEL
+    ))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_line_idx
+
+
 def build_breadcrumb(focus, eco_only=None):
     crumbs = [f'{CYAN if focus is None else GRAY}Overview{RESET}']
     if focus is not None:
@@ -1847,6 +2698,11 @@ def build_breadcrumb(focus, eco_only=None):
             if eco_only:
                 crumbs.append(f'{GRAY}{eco_only}/{RESET}')
             crumbs.append(f'{CYAN}{BOLD}{fval["name"]}{RESET}')
+        elif ft == 'audit':
+            crumbs.append(f'{MAGENTA}{BOLD}Security Audit{RESET}')
+        elif ft == 'finding':
+            crumbs.append(f'{GRAY}Security Audit{RESET}')
+            crumbs.append(f'{YELLOW}{BOLD}{fval["component"][:24]}{RESET}')
         elif ft == 'export':
             if eco_only:
                 crumbs.append(f'{GRAY}{eco_only}/{RESET}')
@@ -1854,9 +2710,17 @@ def build_breadcrumb(focus, eco_only=None):
     return f' {DARK_GRAY}❯{RESET} '.join(crumbs)
 
 
-def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: str = '', scan_dir: Path = None):
-    focus          = None   # None | ('eco', eco) | ('pkg', pkg_dict) | ('export', eco_or_None)
-    parent_eco     = None   # remembers L1 eco when drilling into L1/L2 pkg or export
+def run_interactive(
+    telemetry: dict,
+    direct_only: bool = False,
+    initial_query: str = '',
+    scan_dir: Path = None,
+    initial_audit: dict = None,
+    offline: bool = False,
+):
+    focus          = ('audit', None) if initial_audit is not None else None
+    parent_eco     = None
+    last_audit     = initial_audit
     cursor_idx     = 0
     sub_idx        = 0
     scroll_offset  = 0
@@ -1889,6 +2753,20 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
     signal.signal(signal.SIGINT, sig_handler)
     signal.signal(signal.SIGTERM, sig_handler)
 
+    def trigger_audit(force: bool = False):
+        nonlocal last_audit, focus, sub_idx, scroll_offset, status_msg
+        if force or last_audit is None:
+            sys.stdout.write(
+                f'\033[H\033[J\n  {MAGENTA}{BOLD}■ Running security audit '
+                f'(OSV.dev + APT security + AI/MCP hygiene)...{RESET}\r\n'
+            )
+            sys.stdout.flush()
+            last_audit = run_security_audit(telemetry, offline=offline)
+        focus = ('audit', None)
+        sub_idx = 0
+        scroll_offset = 0
+        status_msg = None
+
     try:
         sys.stdout.write('\033[?1049h\033[?25l')
         sys.stdout.flush()
@@ -1901,11 +2779,14 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
             selected_line_idx = 0
 
             crumb = build_breadcrumb(focus, eco_only=parent_eco)
-            nav_help = (
-                '↑/↓: Select · Enter: Open · Space: Fold · /: Filter · a: All · m: Direct/All · e: Export · q: Quit'
-                if focus is None else
-                '↑/↓: Select · Enter: Open · /: Filter · a: All · m: Direct/All · b/Esc: Back · q: Quit'
-            )
+            if focus is None:
+                nav_help = '↑/↓: Select · Enter: Open · Space: Fold · /: Filter · a: All · s: Security · e: Export · q: Quit'
+            elif focus[0] == 'audit':
+                nav_help = '↑/↓: Select · Enter: Details · e: Export CSV · r: Rescan · b/Esc: Back · q: Quit'
+            elif focus[0] == 'finding':
+                nav_help = 'Enter / b / Esc / ←: Back to Security Audit · q: Quit'
+            else:
+                nav_help = '↑/↓: Select · Enter: Open · /: Filter · a: All · s: Security · b/Esc: Back · q: Quit'
             lines.append(
                 f'  {BOLD}{CYAN}nbom{RESET} {GRAY}v{VERSION}{RESET}  '
                 f'{DARK_GRAY}│{RESET}  {crumb}  '
@@ -1916,6 +2797,7 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
 
             ov_entries = []
             eco_entries = []
+            audit_entries = []
             pkg_actions = []
             export_targets = []
 
@@ -1926,13 +2808,26 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
                     telemetry, layout,
                     direct_only=direct_only, query=query, collapsed=collapsed,
                     cursor_idx=cursor_idx, interactive=True,
-                    export_target=export_path, indent='  ',
+                    export_target=export_path, last_audit=last_audit, indent='  ',
                 )
                 selected_line_idx = len(lines) + c_sel
                 lines.extend(c_lines)
                 if status_msg:
                     ok, msg = status_msg
                     lines.append(f'  {GREEN if ok else RED}{BOLD}■ {msg}{RESET}')
+
+            elif focus[0] == 'audit':
+                f_lines, f_sel, audit_entries = render_security_audit_view(
+                    last_audit, layout, sub_idx=sub_idx, interactive=True,
+                    status_msg=status_msg, indent='  ',
+                )
+                selected_line_idx = len(lines) + f_sel
+                lines.extend(f_lines)
+
+            elif focus[0] == 'finding':
+                f_lines, f_sel = render_finding_detail_view(focus[1], layout, indent='  ')
+                selected_line_idx = len(lines) + f_sel
+                lines.extend(f_lines)
 
             elif focus[0] == 'eco':
                 f_lines, f_sel, eco_entries = render_focused_eco_view(
@@ -2035,6 +2930,56 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
                     edit_buf += key
                 continue
 
+            # L2 Finding Deep-Dive
+            if focus is not None and focus[0] == 'finding':
+                if key in ('q', 'Q'):
+                    break
+                elif key in ('ENTER', 'SPACE', 'ESC', 'BACKSPACE', 'LEFT', 'b', 'B'):
+                    focus = ('audit', None)
+                    scroll_offset = 0
+                continue
+
+            # L1 Security Audit View
+            if focus is not None and focus[0] == 'audit':
+                if key in ('q', 'Q'):
+                    break
+                elif key in ('b', 'B', 'ESC', 'BACKSPACE', 'LEFT'):
+                    focus = None
+                    sub_idx = 0
+                    scroll_offset = 0
+                    status_msg = None
+                elif key in ('r', 'R'):
+                    trigger_audit(force=True)
+                elif key in ('e', 'E'):
+                    out_p = default_audit_path(telemetry['os'])
+                    ok, saved, cnt = export_audit_csv(last_audit, out_p)
+                    status_msg = (True, f'Exported {cnt} findings -> {saved}') if ok else (False, f'Export failed: {cnt}')
+                elif key in ('UP', 'k'):
+                    sub_idx = max(0, sub_idx - 1)
+                    status_msg = None
+                elif key in ('DOWN', 'j'):
+                    sub_idx = min(max(0, len(audit_entries) - 1), sub_idx + 1)
+                    status_msg = None
+                elif key == 'PGUP':
+                    sub_idx = max(0, sub_idx - 10)
+                elif key == 'PGDN':
+                    sub_idx = min(max(0, len(audit_entries) - 1), sub_idx + 10)
+                elif key in ('ENTER', 'SPACE') and audit_entries:
+                    etype, eobj = audit_entries[sub_idx]
+                    if etype == 'back':
+                        focus = None
+                        sub_idx = 0
+                        scroll_offset = 0
+                        status_msg = None
+                    elif etype == 'finding':
+                        focus = ('finding', eobj)
+                        scroll_offset = 0
+                    elif etype == 'export_audit':
+                        out_p = default_audit_path(telemetry['os'])
+                        ok, saved, cnt = export_audit_csv(last_audit, out_p)
+                        status_msg = (True, f'Exported {cnt} findings -> {saved}') if ok else (False, f'Export failed: {cnt}')
+                continue
+
             # L2 Export Checkpoint
             if focus is not None and focus[0] == 'export':
                 if key in ('LEFT', 'UP', 'h', 'k'):
@@ -2082,6 +3027,8 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
                     focus = ('eco', 'all')
                     sub_idx = 0
                     scroll_offset = 0
+                elif key in ('s', 'S'):
+                    trigger_audit(force=False)
                 elif key in ('UP', 'k'):
                     sub_idx = max(0, sub_idx - 1)
                 elif key in ('DOWN', 'j'):
@@ -2135,6 +3082,8 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
                     focus = ('eco', 'all')
                     sub_idx = 0
                     scroll_offset = 0
+                elif key in ('s', 'S'):
+                    trigger_audit(force=False)
                 elif key in ('m', 'M'):
                     direct_only = not direct_only
                     sub_idx = 0
@@ -2201,6 +3150,8 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
                 sub_idx = 0
                 scroll_offset = 0
                 status_msg = None
+            elif key in ('s', 'S'):
+                trigger_audit(force=False)
             elif key in ('m', 'M'):
                 direct_only = not direct_only
                 cursor_idx = 0
@@ -2252,6 +3203,8 @@ def run_interactive(telemetry: dict, direct_only: bool = False, initial_query: s
                     focus = ('eco', 'all')
                     sub_idx = 0
                     scroll_offset = 0
+                elif etype == 'audit':
+                    trigger_audit(force=False)
                 elif etype == 'pkg':
                     parent_eco = None
                     focus = ('pkg', eobj)
@@ -2282,6 +3235,16 @@ def render_static(telemetry: dict, direct_only: bool = False, query: str = ''):
     print()
 
 
+def render_audit_static(audit: dict):
+    term_cols = shutil.get_terminal_size((108, 36)).columns if sys.stdout.isatty() else 108
+    layout = compute_layout(max(108, term_cols) if not sys.stdout.isatty() else term_cols)
+    lines, _, _ = render_security_audit_view(audit, layout, interactive=False, indent=' ')
+    print()
+    for ln in lines:
+        print(ln)
+    print()
+
+
 ################################################################################
 # CLI Entrypoint
 ################################################################################
@@ -2289,19 +3252,21 @@ def render_static(telemetry: dict, direct_only: bool = False, query: str = ''):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog='nbom',
-        description='Host Software Bill of Materials explorer & CSV .sbom exporter (ncrush UIUX).',
+        description='Host Software Bill of Materials explorer, security auditor & CSV .sbom exporter (ncrush UIUX).',
     )
     p.add_argument('-s', '--static', action='store_true', help='Print static ncrush table report and exit')
+    p.add_argument('--scan', '--audit', dest='scan', action='store_true', help='Run live security audit (OSV.dev + APT security + AI/MCP hygiene)')
+    p.add_argument('--offline', action='store_true', help='Skip live OSV.dev network queries during --scan / s audit')
     p.add_argument(
         '-e', '--export',
-        nargs='?', const='AUTO', default=None, metavar='FILE.sbom',
-        help='Export comma-separated .sbom file (default: <host>_<YYYY-MM-DD>.sbom)',
+        nargs='?', const='AUTO', default=None, metavar='FILE',
+        help='Export comma-separated .sbom (or security audit .csv when combined with --scan)',
     )
     p.add_argument('--direct', action='store_true', help='Limit view/export to direct/relevant packages (exclude auto-deps)')
     p.add_argument('--ecosystem', default='', help='Comma-separated ecosystems to include (e.g. runtime,docker,npm,pypi,apt,snap,binary)')
     p.add_argument('--filter', default='', help='Substring filter on package name, version, category, or PURL')
     p.add_argument('--scan-dir', default='', help='Also scan a project directory for lockfiles (package-lock.json, requirements.txt, go.mod)')
-    p.add_argument('--json', action='store_true', help='Output full SBOM as JSON to stdout')
+    p.add_argument('--json', action='store_true', help='Output full SBOM (or security audit with --scan) as JSON to stdout')
     p.add_argument('-v', '--version', action='version', version=f'nbom v{VERSION}')
     return p
 
@@ -2326,6 +3291,31 @@ def main():
 
     filtered = filter_packages(telemetry['packages'], direct_only=args.direct, query=args.filter)
 
+    if args.scan:
+        if show_scan:
+            sys.stdout.write(f'{MAGENTA}■ Running security audit (OSV.dev + APT security + AI/MCP hygiene)...{RESET}')
+            sys.stdout.flush()
+        audit = run_security_audit(telemetry, offline=args.offline)
+        if show_scan:
+            sys.stdout.write('\033[2K\r')
+            sys.stdout.flush()
+        if args.json:
+            print(json.dumps(audit, indent=2))
+            return 0
+        if args.export is not None:
+            out_p = default_audit_path(telemetry['os']) if args.export == 'AUTO' else Path(args.export).expanduser()
+            ok, saved, cnt = export_audit_csv(audit, out_p)
+            if not ok:
+                print(f'ERROR: Failed to export {saved}: {cnt}', file=sys.stderr)
+                return 1
+            print(f'{GREEN}■ Exported {cnt} security findings{RESET} -> {WHITE}{saved}{RESET}')
+            return 0
+        if args.static or not sys.stdout.isatty():
+            render_audit_static(audit)
+            return 0
+        run_interactive(telemetry, direct_only=args.direct, initial_query=args.filter, scan_dir=scan_dir, initial_audit=audit, offline=args.offline)
+        return 0
+
     if args.json:
         payload = {**telemetry, 'packages': filtered, 'count': len(filtered)}
         print(json.dumps(payload, indent=2))
@@ -2344,7 +3334,7 @@ def main():
         render_static(telemetry, direct_only=args.direct, query=args.filter)
         return 0
 
-    run_interactive(telemetry, direct_only=args.direct, initial_query=args.filter, scan_dir=scan_dir)
+    run_interactive(telemetry, direct_only=args.direct, initial_query=args.filter, scan_dir=scan_dir, offline=args.offline)
     return 0
 
 
