@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Unit tests for nbom (ncrush UIUX, collectors, PURLs, CSV .sbom export, alignment, adaptive theme)."""
+
+import csv
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+import nbom  # noqa: E402
+
+
+def _sample_telemetry():
+    os_info = {'id': 'ubuntu', 'pretty': 'Ubuntu 26.04 LTS', 'version': '26.04', 'kernel': '7.0.0-48-generic', 'arch': 'x86_64', 'host': 'fimbulvetr'}
+    ts = '2026-12-18T12:25:00Z'
+    pkgs = [
+        nbom.make_pkg('node', '22.24.0', 'runtime', 'direct', 'x86_64', 'node', '/usr/local/bin/node', 'runtime-probe', 'fimbulvetr', ts, 'ubuntu', 'runtime', 'v22.24.0'),
+        nbom.make_pkg('python3', '3.14.4', 'runtime', 'direct', 'x86_64', 'python3', '/usr/bin/python3', 'runtime-probe', 'fimbulvetr', ts, 'ubuntu', 'runtime', 'Python 3.14.4'),
+        nbom.make_pkg('lscr.io/linuxserver/jellyfin', '12.4.0', 'docker', 'direct', 'linux/amd64', 'lscr.io/linuxserver/jellyfin:latest', 'container://jellyfin', 'docker-container', 'fimbulvetr', ts, 'ubuntu', 'container', 'container:jellyfin (running)'),
+        nbom.make_pkg('@anthropic-ai/claude-code', '1.0.2', 'npm', 'direct', 'noarch', '@anthropic-ai/claude-code', '/usr/local/lib/node_modules/@anthropic-ai/claude-code', 'npm-global', 'fimbulvetr', ts, 'ubuntu'),
+        nbom.make_pkg('PyYAML', '6.0.2', 'pypi', 'direct', 'noarch', 'PyYAML', '/usr/lib/python3/dist-packages', 'python-pip', 'fimbulvetr', ts, 'ubuntu'),
+        nbom.make_pkg('openssl', '3.5.5-0ubuntu1', 'apt', 'direct', 'amd64', 'openssl', '/var/lib/dpkg/status', 'dpkg-query', 'fimbulvetr', ts, 'ubuntu'),
+        nbom.make_pkg('libssl3t64', '3.5.5-0ubuntu1', 'apt', 'dep', 'amd64', 'openssl', '/var/lib/dpkg/status', 'dpkg-query', 'fimbulvetr', ts, 'ubuntu'),
+    ]
+    return {'os': os_info, 'collected_at': ts, 'elapsed_s': 0.42, 'scan_dir': '', 'packages': pkgs}
+
+
+class TestPurlAndClassify(unittest.TestCase):
+    def test_purl_formats(self):
+        self.assertEqual(nbom.make_purl('apt', 'openssl', '3.5.5', 'amd64', 'ubuntu'), 'pkg:deb/ubuntu/openssl@3.5.5?arch=amd64')
+        self.assertEqual(nbom.make_purl('npm', '@scope/pkg', '1.2.3'), 'pkg:npm/%40scope/pkg@1.2.3')
+        self.assertEqual(nbom.make_purl('pypi', 'PyYAML', '6.0.2'), 'pkg:pypi/pyyaml@6.0.2')
+        self.assertEqual(nbom.make_purl('docker', 'jellyfin/jellyfin', '12.4.0'), 'pkg:docker/jellyfin/jellyfin@12.4.0')
+        self.assertEqual(nbom.make_purl('runtime', 'node', '22.24.0'), 'pkg:generic/node@22.24.0')
+
+    def test_category_classification(self):
+        self.assertEqual(nbom.classify_category('openssl', 'utils', 'apt'), 'crypto')
+        self.assertEqual(nbom.classify_category('nodejs', 'javascript', 'apt'), 'runtime')
+        self.assertEqual(nbom.classify_category('tailscale', 'net', 'apt'), 'network')
+        self.assertEqual(nbom.classify_category('jellyfin/jellyfin', '', 'docker'), 'container')
+
+
+class TestExportAndLockfiles(unittest.TestCase):
+    def test_csv_sbom_export_roundtrip_and_extensions(self):
+        tel = _sample_telemetry()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'fimbulvetr_audit'
+            ok, saved, count = nbom.export_sbom_csv(tel['packages'], out)
+            self.assertTrue(ok)
+            self.assertEqual(saved.suffix, '.sbom')
+            self.assertEqual(count, len(tel['packages']))
+
+            with open(saved, 'r', encoding='utf-8', newline='') as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), len(tel['packages']))
+            self.assertEqual(tuple(rows[0].keys()), nbom.CSV_FIELDS)
+            self.assertEqual(rows[0]['name'], 'node')
+            self.assertEqual(rows[0]['purl'], 'pkg:generic/node@22.24.0')
+
+            # Explicit .csv extension should also be honored without double-suffixing
+            ok2, saved2, _ = nbom.export_sbom_csv(tel['packages'], Path(tmp) / 'export.csv')
+            self.assertTrue(ok2)
+            self.assertEqual(saved2.name, 'export.csv')
+
+    def test_project_lockfiles_collector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / 'package-lock.json').write_text(json.dumps({
+                'packages': {
+                    '': {'name': 'demo'},
+                    'node_modules/express': {'version': '4.21.2'},
+                    'node_modules/express/node_modules/ms': {'version': '2.1.3'},
+                }
+            }), encoding='utf-8')
+            (d / 'requirements.txt').write_text('# comment\nrequests==2.32.3\nflask>=3.1.0\n', encoding='utf-8')
+            (d / 'go.mod').write_text('module demo\nrequire (\n  github.com/gin-gonic/gin v1.10.0\n)\n', encoding='utf-8')
+
+            os_info = {'id': 'ubuntu', 'host': 'test', 'arch': 'x86_64'}
+            pkgs = nbom.collect_project_lockfiles(d, os_info, '2026-12-18T12:25:00Z')
+            names = {p['name']: (p['version'], p['scope']) for p in pkgs}
+            self.assertEqual(names['express'], ('4.21.2', 'direct'))
+            self.assertEqual(names['ms'], ('2.1.3', 'dep'))
+            self.assertEqual(names['requests'], ('2.32.3', 'direct'))
+            self.assertEqual(names['github.com/gin-gonic/gin'], ('v1.10.0', 'direct'))
+
+
+class TestNcrushAlignmentAndTheme(unittest.TestCase):
+    def _assert_aligned_and_signed(self, lines, expected_outer):
+        for ln in lines:
+            self.assertEqual(nbom.vis_len(ln), expected_outer, f'Misaligned line ({nbom.vis_len(ln)} != {expected_outer}): {ln!r}')
+        plain_bot = nbom.ANSI_RE.sub('', lines[-1])
+        self.assertTrue(plain_bot.endswith('⬡─╯') or plain_bot.endswith('⬢─╯'), f'Missing ncrush marker: {plain_bot!r}')
+        pos = nbom.find_ncrush_marker(lines)
+        self.assertEqual(pos, (len(lines), expected_outer - 2))
+
+    def test_all_views_aligned_across_widths(self):
+        tel = _sample_telemetry()
+        for cols in (84, 108, 136):
+            layout = nbom.compute_layout(cols)
+            expected_outer = layout['inner_w'] + 4
+
+            ov_i, _, _ = nbom.render_overview_card(tel, layout, interactive=True)
+            self._assert_aligned_and_signed(ov_i, expected_outer)
+
+            ov_s, _, _ = nbom.render_overview_card(tel, layout, interactive=False)
+            self._assert_aligned_and_signed(ov_s, expected_outer)
+
+            eco_l, _, eco_entries = nbom.render_focused_eco_view('apt', tel, layout)
+            self._assert_aligned_and_signed(eco_l, expected_outer)
+            self.assertEqual(eco_entries[0], ('back', None))
+            self.assertIn('..', nbom.ANSI_RE.sub('', '\n'.join(eco_l)))
+
+            all_l, _, all_entries = nbom.render_focused_eco_view('all', tel, layout)
+            self._assert_aligned_and_signed(all_l, expected_outer)
+            self.assertEqual(all_entries[0], ('back', None))
+            self.assertEqual(len([e for e in all_entries if e[0] == 'pkg']), len(tel['packages']))
+
+            empty_l, _, _ = nbom.render_focused_eco_view('apt', tel, layout, query='zzz_no_match')
+            self._assert_aligned_and_signed(empty_l, expected_outer)
+
+            pkg_l, _, _ = nbom.render_focused_pkg_view(tel['packages'][0], layout)
+            self._assert_aligned_and_signed(pkg_l, expected_outer)
+
+            exp_l, _, _ = nbom.render_export_checkpoint_view(tel, layout, 'full', Path('/tmp/out.sbom'), tel['packages'])
+            self._assert_aligned_and_signed(exp_l, expected_outer)
+
+    def test_adaptive_light_dark_theme_and_border_pulse(self):
+        self.assertGreater(nbom._parse_osc11_lum('\x1b]11;rgb:ffff/ffff/ffff\x07'), 0.9)
+        self.assertLess(nbom._parse_osc11_lum('\x1b]11;rgb:1010/1010/1010\x1b\\'), 0.1)
+        try:
+            for mode, lo, hi in (('dark', 28, 78), ('light', 168, 232)):
+                nbom.apply_ncrush_theme(mode)
+                self.assertEqual(nbom.WHITE, '\033[39m')
+                for t in (0.0, 1.57, 3.14, 4.71):
+                    v = int(re.search(r'38;2;(\d+);', nbom.ncrush_sig(t=t, animated=True)).group(1))
+                    self.assertGreaterEqual(v, lo)
+                    self.assertLessEqual(v, hi)
+        finally:
+            nbom.apply_ncrush_theme('dark')
+
+
+class TestCLI(unittest.TestCase):
+    def test_version_and_live_export(self):
+        v = subprocess.run([sys.executable, str(REPO_ROOT / 'nbom.py'), '--version'], capture_output=True, text=True, check=True)
+        self.assertEqual(v.stdout.strip(), f'nbom v{nbom.VERSION}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / 'live_test.sbom'
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / 'nbom.py'), '--ecosystem', 'runtime,npm', '-e', str(out_file)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(out_file.is_file())
+            with open(out_file, 'r', encoding='utf-8') as f:
+                rows = list(csv.DictReader(f))
+            names = {r['name'] for r in rows}
+            self.assertIn('node', names)
+            self.assertIn('python3', names)
+            self.assertIn('linux-kernel', names)
+
+
+if __name__ == '__main__':
+    unittest.main()
