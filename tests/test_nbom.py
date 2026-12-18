@@ -186,17 +186,34 @@ class TestNcrushAlignmentAndTheme(unittest.TestCase):
             self.assertEqual(tuple(rows[0].keys()), nbom.AUDIT_CSV_FIELDS)
 
     def test_adaptive_light_dark_theme_and_border_pulse(self):
+        import os as _os
         self.assertGreater(nbom._parse_osc11_lum('\x1b]11;rgb:ffff/ffff/ffff\x07'), 0.9)
         self.assertLess(nbom._parse_osc11_lum('\x1b]11;rgb:1010/1010/1010\x1b\\'), 0.1)
+        orig_env = {k: _os.environ.get(k) for k in ('NCRUSH_THEME', 'TERM_PROGRAM', 'COLORTERM', 'STY', 'TMUX')}
         try:
-            for mode, lo, hi in (('dark', 28, 78), ('light', 168, 232)):
+            _os.environ['NCRUSH_THEME'] = 'light'
+            self.assertEqual(nbom.detect_terminal_theme(), 'light')
+            _os.environ.pop('NCRUSH_THEME', None)
+            _os.environ['TERM_PROGRAM'] = 'Apple_Terminal'
+            _os.environ['COLORTERM'] = 'truecolor'
+            self.assertFalse(nbom.supports_truecolor())
+
+            for mode, lo, hi, idx_lo, idx_hi in (('dark', 28, 78, 234, 239), ('light', 168, 232, 248, 254)):
                 nbom.apply_ncrush_theme(mode)
                 self.assertEqual(nbom.WHITE, '\033[39m')
                 for t in (0.0, 1.57, 3.14, 4.71):
-                    v = int(re.search(r'38;2;(\d+);', nbom.ncrush_sig(t=t, animated=True)).group(1))
+                    v = int(re.search(r'38;2;(\d+);', nbom.ncrush_sig(t=t, animated=True, truecolor=True)).group(1))
                     self.assertGreaterEqual(v, lo)
                     self.assertLessEqual(v, hi)
+                    idx = int(re.search(r'38;5;(\d+)m', nbom.ncrush_sig(t=t, animated=True, truecolor=False)).group(1))
+                    self.assertGreaterEqual(idx, idx_lo)
+                    self.assertLessEqual(idx, idx_hi)
         finally:
+            for k, val in orig_env.items():
+                if val is None:
+                    _os.environ.pop(k, None)
+                else:
+                    _os.environ[k] = val
             nbom.apply_ncrush_theme('dark')
 
 
