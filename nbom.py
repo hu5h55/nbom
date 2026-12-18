@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 ################################################################################
 # nbom — Host Software Bill of Materials TUI/CLI & CSV Exporter (ncrush UIUX)
-# Version: 1.1.0
+# Version: 1.1.1
 ################################################################################
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 import argparse
 import csv
@@ -23,6 +23,7 @@ import sys
 import tempfile
 import termios
 import textwrap
+import threading
 import time
 import tty
 import unicodedata
@@ -74,6 +75,7 @@ DIM       = '\033[2m'
 RESET     = '\033[0m'
 
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
+SPINNER_FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
 SEMVER_RE = re.compile(r'(?:v|version\s+)?(\d+\.\d+(?:\.\d+)?(?:[-+~._][A-Za-z0-9.+-]+)?)', re.I)
 SCRIPT_VER_RE = re.compile(r'''^\s*(?:__version__|VERSION)\s*=\s*['"]([^'"]+)['"]''')
 
@@ -389,6 +391,93 @@ def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None):
             r, c = marker_pos
             sys.stdout.write(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
             sys.stdout.flush()
+
+
+def run_with_spinner(
+    label: str,
+    fn,
+    *args,
+    color=None,
+    clear_screen: bool = False,
+    enabled: bool = True,
+    progress: bool = False,
+    **kwargs,
+):
+    """Run blocking `fn(*args, **kwargs)` with a live Braille spinner, percentage bar & active phase."""
+    if not enabled or not sys.stdout.isatty():
+        return fn(*args, **kwargs)
+
+    if color is None:
+        color = CYAN
+
+    state = {'pct': None, 'detail': ''}
+    state_lock = threading.Lock()
+    result, err = [None], [None]
+    finished = threading.Event()
+
+    def _report(pct=None, detail=None, done=None, total=None):
+        with state_lock:
+            if done is not None and total:
+                pct = int(round((done / total) * 100))
+            if pct is not None:
+                state['pct'] = max(0, min(100, int(pct)))
+            if detail is not None:
+                state['detail'] = str(detail)
+
+    call_kwargs = dict(kwargs)
+    if progress:
+        call_kwargs['on_progress'] = _report
+
+    def _worker():
+        try:
+            result[0] = fn(*args, **call_kwargs)
+        except BaseException as exc:
+            err[0] = exc
+        finally:
+            finished.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+    if clear_screen:
+        sys.stdout.write('\033[H\033[J')
+    else:
+        sys.stdout.write('\033[?25l')
+
+    idx = 0
+    try:
+        while True:
+            frame = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
+            with state_lock:
+                cur_pct = state['pct']
+                cur_detail = state['detail']
+            cols = shutil.get_terminal_size((80, 24)).columns
+            bar_part = ''
+            if cur_pct is not None:
+                if cols >= 72:
+                    filled = int(round((cur_pct / 100.0) * 10))
+                    bar_part = f'  {color}{"█" * filled}{DARK_GRAY}{"░" * (10 - filled)}{RESET} {WHITE}{cur_pct:3d}%{RESET}'
+                else:
+                    bar_part = f'  {WHITE}{cur_pct:3d}%{RESET}'
+            detail_part = f'  {GRAY}· {cur_detail}{RESET}' if cur_detail else ''
+            if clear_screen:
+                raw_line = f'  {color}{BOLD}{frame} {label}{RESET}{bar_part}{detail_part}'
+                sys.stdout.write(f'\033[2;1H\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            else:
+                raw_line = f'  {color}{BOLD}{frame}{RESET} {label}{bar_part}{detail_part}'
+                sys.stdout.write(f'\r\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            sys.stdout.flush()
+            if finished.wait(0.08):
+                break
+            idx += 1
+    finally:
+        if not clear_screen:
+            sys.stdout.write('\033[2K\r\033[?25h')
+            sys.stdout.flush()
+
+    if err[0] is not None:
+        raise err[0]
+    return result[0]
 
 
 ################################################################################
@@ -1246,7 +1335,7 @@ def collect_project_lockfiles(scan_dir: Path, os_info: dict, collected_at: str) 
     return pkgs
 
 
-def collect_sbom(ecosystems_filter=None, scan_dir: Path = None) -> dict:
+def collect_sbom(ecosystems_filter=None, scan_dir: Path = None, on_progress=None) -> dict:
     t0 = time.monotonic()
     os_info = get_os_info()
     collected_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -1263,6 +1352,22 @@ def collect_sbom(ecosystems_filter=None, scan_dir: Path = None) -> dict:
     if scan_dir:
         tasks['lockfile'] = lambda: collect_project_lockfiles(scan_dir, os_info, collected_at)
 
+    task_labels = {
+        'runtime': 'runtimes',
+        'apt': 'apt',
+        'npm': 'npm',
+        'pypi': 'pip',
+        'docker': 'docker',
+        'snap': 'snap',
+        'extra': 'pkg-mgrs',
+        'lockfile': 'lockfiles',
+    }
+    pending = OrderedDict((k, task_labels[k]) for k in tasks)
+    total_steps = len(tasks) + 1
+    done_steps = 0
+    if on_progress:
+        on_progress(done=0, total=total_steps, detail=', '.join(list(pending.values())[:5]))
+
     results = {}
     with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
         futs = {ex.submit(fn): name for name, fn in tasks.items()}
@@ -1272,9 +1377,16 @@ def collect_sbom(ecosystems_filter=None, scan_dir: Path = None) -> dict:
                 results[key] = fut.result() or []
             except Exception:
                 results[key] = []
+            pending.pop(key, None)
+            done_steps += 1
+            if on_progress:
+                rem = ', '.join(list(pending.values())[:4]) if pending else 'local binaries'
+                on_progress(done=done_steps, total=total_steps, detail=rem)
 
     known_runtime_names = {p['name'] for p in results.get('runtime', [])}
     results['binary'] = collect_local_binaries(os_info, collected_at, known_runtime_names)
+    if on_progress:
+        on_progress(done=total_steps, total=total_steps, detail='indexing')
 
     all_pkgs = []
     seen = set()
@@ -1692,8 +1804,12 @@ def _certifi_uses_system_ca() -> bool:
     return False
 
 
-def run_security_audit(telemetry: dict, offline: bool = False) -> dict:
+def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None) -> dict:
     """Run live OSV.dev + APT security + Ubuntu Pro ESM + AI/supply-chain hygiene audit."""
+    def _prog(pct=None, detail=None):
+        if on_progress:
+            on_progress(pct=pct, detail=detail)
+
     t0 = time.monotonic()
     scanned_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     os_info = telemetry['os']
@@ -1701,12 +1817,24 @@ def run_security_audit(telemetry: dict, offline: bool = False) -> dict:
     distro_id = (os_info.get('id') or '').lower()
     distro_ver = os_info.get('version') or ''
 
-    # Run local checks concurrently with OSV queries
-    with ThreadPoolExecutor(max_workers=3) as ex:
+    # Run local checks concurrently with live phase updates
+    _prog(5, 'apt security, AI/MCP hygiene')
+    upgradable, pro_attached = {}, False
+    hygiene_findings = []
+    with ThreadPoolExecutor(max_workers=2) as ex:
         fut_apt = ex.submit(_check_apt_security_and_pro)
         fut_hyg = ex.submit(_check_local_hygiene, telemetry)
-        upgradable, pro_attached = fut_apt.result()
-        hygiene_findings = fut_hyg.result()
+        pending_local = {fut_apt: 'apt security', fut_hyg: 'AI/MCP hygiene'}
+        for fut in as_completed(list(pending_local.keys())):
+            if fut is fut_apt:
+                upgradable, pro_attached = fut.result()
+            else:
+                hygiene_findings = fut.result()
+            pending_local.pop(fut, None)
+            if pending_local:
+                rem_lbl = next(iter(pending_local.values()))
+                _prog(15 if not offline else 50, rem_lbl)
+    _prog(25 if not offline else 92, 'OSV.dev query prep' if not offline else 'finalizing')
 
     findings = []
     osv_status = 'skipped (offline)' if offline else 'ok'
@@ -1772,8 +1900,10 @@ def run_security_audit(telemetry: dict, offline: bool = False) -> dict:
 
         osv_query_count = len(queries)
         CHUNK = 250
+        n_batches = max(1, (len(queries) + CHUNK - 1) // CHUNK) if queries else 0
         try:
-            for i in range(0, len(queries), CHUNK):
+            for b_idx, i in enumerate(range(0, len(queries), CHUNK), start=1):
+                _prog(25 + int(((b_idx - 1) / n_batches) * 50), f'OSV.dev batch {b_idx}/{n_batches} ({len(queries)} pkgs)')
                 res = _osv_querybatch(queries[i:i + CHUNK], timeout=15.0)
                 for (kind, p), item in zip(q_meta[i:i + CHUNK], res):
                     vids = [v['id'] for v in (item.get('vulns') or []) if v.get('id')]
@@ -1785,10 +1915,11 @@ def run_security_audit(telemetry: dict, offline: bool = False) -> dict:
                         official = [v for v in vids if v.startswith(('USN-', 'DSA-', 'DLA-'))]
                         if official:
                             osv_apt_usns.setdefault(p['source'], {'pkg': p, 'usns': set()})['usns'].update(official)
+                _prog(25 + int((b_idx / n_batches) * 50), f'OSV.dev batch {b_idx}/{n_batches}')
         except Exception as exc:
             osv_status = f'offline/error ({type(exc).__name__})'
 
-    # Fetch OSV metadata concurrently for direct hits + sample top USNs (cap at 30 requests for speed)
+    # Fetch OSV metadata concurrently for direct hits + sample top USNs (cap at 35 requests for speed)
     vuln_ids_to_fetch = OrderedDict()
     for _, vids in osv_direct_hits:
         for vid in vids[:5]:
@@ -1800,9 +1931,18 @@ def run_security_audit(telemetry: dict, offline: bool = False) -> dict:
 
     vuln_details = {}
     if vuln_ids_to_fetch and osv_status == 'ok':
+        vid_list = list(vuln_ids_to_fetch.keys())
+        n_vids = len(vid_list)
+        _prog(75, f'OSV advisories (0/{n_vids})')
         with ThreadPoolExecutor(max_workers=10) as ex:
-            for d in ex.map(_osv_fetch_vuln, list(vuln_ids_to_fetch.keys())):
+            vfuts = {ex.submit(_osv_fetch_vuln, vid): vid for vid in vid_list}
+            done_v = 0
+            for vf in as_completed(vfuts):
+                d = vf.result()
                 vuln_details[d['id']] = d
+                done_v += 1
+                _prog(75 + int((done_v / n_vids) * 21), f'OSV advisories ({done_v}/{n_vids})')
+    _prog(98, 'finalizing findings')
 
     # Build findings from pending APT security upgrades (enriched with OSV USN IDs!)
     high_cats = {'network', 'crypto', 'container', 'runtime', 'web', 'database', 'system'}
@@ -2756,12 +2896,15 @@ def run_interactive(
     def trigger_audit(force: bool = False):
         nonlocal last_audit, focus, sub_idx, scroll_offset, status_msg
         if force or last_audit is None:
-            sys.stdout.write(
-                f'\033[H\033[J\n  {MAGENTA}{BOLD}■ Running security audit '
-                f'(OSV.dev + APT security + AI/MCP hygiene)...{RESET}\r\n'
+            last_audit = run_with_spinner(
+                'Running security audit',
+                run_security_audit,
+                telemetry,
+                offline=offline,
+                color=MAGENTA,
+                clear_screen=True,
+                progress=True,
             )
-            sys.stdout.flush()
-            last_audit = run_security_audit(telemetry, offline=offline)
         focus = ('audit', None)
         sub_idx = 0
         scroll_offset = 0
@@ -3163,9 +3306,13 @@ def run_interactive(
                 checkpoint_btn = 0
                 scroll_offset = 0
             elif key in ('r', 'R'):
-                sys.stdout.write(f'\033[H\033[J\n  {CYAN}{BOLD}■ Rescanning host software inventory...{RESET}\r\n')
-                sys.stdout.flush()
-                telemetry = collect_sbom(scan_dir=scan_dir)
+                telemetry = run_with_spinner(
+                    'Rescanning host inventory',
+                    collect_sbom,
+                    scan_dir=scan_dir,
+                    clear_screen=True,
+                    progress=True,
+                )
                 status_msg = (True, f'Rescanned {len(telemetry["packages"])} packages in {telemetry["elapsed_s"]}s')
             elif key in ('UP', 'k'):
                 cursor_idx = max(0, cursor_idx - 1)
@@ -3279,26 +3426,29 @@ def main():
     scan_dir = Path(args.scan_dir).expanduser().resolve() if args.scan_dir else None
 
     show_scan = sys.stdout.isatty() and not args.json
-    if show_scan:
-        sys.stdout.write(f'{CYAN}■ Scanning host software inventory...{RESET}')
-        sys.stdout.flush()
-
-    telemetry = collect_sbom(ecosystems_filter=eco_filter, scan_dir=scan_dir)
-
-    if show_scan:
-        sys.stdout.write('\033[2K\r')
-        sys.stdout.flush()
+    telemetry = run_with_spinner(
+        'Scanning host inventory',
+        collect_sbom,
+        ecosystems_filter=eco_filter,
+        scan_dir=scan_dir,
+        clear_screen=False,
+        enabled=show_scan,
+        progress=True,
+    )
 
     filtered = filter_packages(telemetry['packages'], direct_only=args.direct, query=args.filter)
 
     if args.scan:
-        if show_scan:
-            sys.stdout.write(f'{MAGENTA}■ Running security audit (OSV.dev + APT security + AI/MCP hygiene)...{RESET}')
-            sys.stdout.flush()
-        audit = run_security_audit(telemetry, offline=args.offline)
-        if show_scan:
-            sys.stdout.write('\033[2K\r')
-            sys.stdout.flush()
+        audit = run_with_spinner(
+            'Running security audit',
+            run_security_audit,
+            telemetry,
+            offline=args.offline,
+            color=MAGENTA,
+            clear_screen=False,
+            enabled=show_scan,
+            progress=True,
+        )
         if args.json:
             print(json.dumps(audit, indent=2))
             return 0

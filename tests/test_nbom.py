@@ -2,11 +2,13 @@
 """Unit tests for nbom (ncrush UIUX, collectors, PURLs, CSV .sbom export, alignment, adaptive theme)."""
 
 import csv
+import io
 import json
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -216,6 +218,46 @@ class TestCLI(unittest.TestCase):
             self.assertIn('node', names)
             self.assertIn('python3', names)
             self.assertIn('linux-kernel', names)
+
+    def test_braille_spinner_helper(self):
+        self.assertEqual(nbom.SPINNER_FRAMES, ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'))
+        for ch in nbom.SPINNER_FRAMES:
+            self.assertEqual(nbom.char_width(ch), 1)
+        self.assertEqual(nbom.run_with_spinner('Testing...', lambda a, b: a + b, 2, 3, enabled=False), 5)
+        with self.assertRaises(ValueError):
+            nbom.run_with_spinner('Failing...', lambda: (_ for _ in ()).throw(ValueError('boom')), enabled=False)
+
+        # Fake TTY stdout to assert Braille animation + percentage bar + active phase + clean line teardown
+        class _FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        def _work(on_progress=None):
+            if on_progress:
+                on_progress(done=1, total=4, detail='apt, pip')
+            time.sleep(0.10)
+            if on_progress:
+                on_progress(done=3, total=4, detail='docker')
+            time.sleep(0.10)
+            return 'ok'
+
+        fake = _FakeTTY()
+        orig_stdout = sys.stdout
+        try:
+            sys.stdout = fake
+            res = nbom.run_with_spinner('Scanning host inventory', _work, clear_screen=False, progress=True)
+        finally:
+            sys.stdout = orig_stdout
+        self.assertEqual(res, 'ok')
+        out = fake.getvalue()
+        plain = nbom.ANSI_RE.sub('', out)
+        self.assertIn('⠋', out)
+        self.assertIn('⠙', out)
+        self.assertIn('25%', plain)
+        self.assertIn('75%', plain)
+        self.assertIn('apt, pip', plain)
+        self.assertIn('docker', plain)
+        self.assertIn('\033[2K\r\033[?25h', out)
 
 
 if __name__ == '__main__':

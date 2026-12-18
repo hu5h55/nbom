@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nbom"
-version = "1.1.0"
+version = "1.1.1"
 description = "nbom: Zero-dependency host SBOM explorer, live security auditor & CSV .sbom exporter (ncrush UIUX)"
 readme = "README.md"
 license = {text = "MIT"}

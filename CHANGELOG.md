@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.1.1] - 2026-12-18
+
+### Changed
+- **Live Braille Progress Spinners (`ncrush` v1.1.0)**:
+  - Replaced all static scanning/auditing banners with the standard 10-frame Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) paired with a compact 10-cell percentage bar (`██████░░░░  62%`) and live active phase indicator via `run_with_spinner(..., progress=True)`.
+  - Inventory scans report live remaining ecosystems (`runtimes, apt, npm, pip, docker` → `local binaries` → `indexing`); security audits (`s` / `--scan`) report `apt security, AI/MCP hygiene` → `OSV.dev batch X/Y` → `OSV advisories (k/N)` → `finalizing`.
+  - Animates flicker-free in place on TTY startup (`\r\033[2K` with clean `\033[2K\r\033[?25h` teardown) and inside the interactive alt-screen (`\033[2;1H\033[2K`), while staying completely silent when piped or in `--json` mode.
+  - Added unit test coverage (`test_braille_spinner_helper`) verifying 1-cell Braille widths, animation frames, percentage + phase reporting, exception propagation, and clean line teardown.
+
+---
+
 ## [1.1.0] - 2026-12-18
 
 ### Added
