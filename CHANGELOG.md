@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] - 2026-12-19
+
+### Added
+- **Production / Regulatory Audit-Grade Documentation (Option C — Plain-Text IPO Standard)**:
+  - Added `SPDX-License-Identifier: MIT` header and plain-text module specification to `nbom.py` documenting trust boundaries, privilege model, subprocess safety (`shell=False`, `LC_ALL=C`, read-only allowlist), atomic write semantics, OSV.dev network egress/privacy (`--offline` contract), secret-handling invariants, and exit codes.
+  - Standardized all **64/64 top-level functions** (`71/71` total definitions in `nbom.py`, `22/22` in `tests/test_nbom.py`) to a uniform, zero-markup 4-section specification (**Input** split into `Parameters` + `External Sources`, concrete **Objective** rules/fallbacks, explicit **Output** + `Side Effects`, and literal **Example Output**) that is both human-readable in plain diffs and programmatically verifiable via AST.
+  - Added numbered step-by-step walkthrough headers inside all major multi-phase functions (`run_interactive`, `run_security_audit`, `_check_local_hygiene`, `render_overview_card`, `collect_sbom`, `collect_docker`, `main`, etc.) plus explicit audit rationale on every broad `except` block (`0` undocumented catches).
+- **Collector Error Visibility (`collector_errors`)**:
+  - `collect_sbom()` now records any failed ecosystem collector in `telemetry['collector_errors']` (surfaced in `--json` output) instead of silently omitting an ecosystem.
+  - `run_security_audit()` emits an explicit `INFO` finding (`source="sbom-collector"`, `advisories=["COLLECTOR-ERROR"]`) whenever one or more collectors failed, preventing silent incomplete SBOM audits.
+- **Unit Tests for Audit Hardening (`TestAuditHardening`)**:
+  - Added `test_collector_errors_recorded_and_surfaced_in_audit` and `test_dynamic_nextcloud_container_discovery` (`11/11` passing).
+
+### Changed
+- **Dynamic Nextcloud Container Discovery**: Replaced the hardcoded `'nextcloud'` container name check in `_check_local_hygiene()` with dynamic discovery of all running Nextcloud app containers from telemetry (excluding `*cron` sidecars and stopped containers, validated against Docker's `[A-Za-z0-9][A-Za-z0-9_.-]*` name grammar).
+
+---
+
 ## [1.1.2] - 2026-12-18
 
 ### Fixed

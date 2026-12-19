@@ -1,10 +1,37 @@
 #!/usr/bin/env python3
-################################################################################
-# nbom — Host Software Bill of Materials TUI/CLI & CSV Exporter (ncrush UIUX)
-# Version: 1.1.2
-################################################################################
+# SPDX-License-Identifier: MIT
+"""nbom — Host Software Bill of Materials (SBOM) explorer, security auditor & CSV exporter.
 
-VERSION = "1.1.2"
+Produces a structured, standards-aligned software inventory (RFC 4180 CSV with
+Package URLs / PURLs) and an optional vulnerability & supply-chain audit using
+only the Python 3 standard library. Styled with the ncrush v1.2.0 terminal UI/UX.
+
+Security & Trust Boundaries:
+  - Privileges: Designed for unprivileged execution; never escalates privileges
+    or invokes sudo. Docker/Snap/Flatpak/Pro collectors gracefully degrade when
+    their sockets or binaries are inaccessible.
+  - Subprocess safety: All external commands execute via run_cmd() using
+    explicit argv lists (shell=False), forced LC_ALL=C locale, and bounded
+    timeouts. Untrusted executables in /usr/local/bin and ~/.local/bin are
+    inspected passively (header read) unless listed in safe_version_bins.
+  - File system writes: Strictly read-only during inventory and audit. Writes
+    occur only when the operator explicitly invokes export (-e or interactive e),
+    using atomic same-directory tempfile.mkstemp (mode 0600) + os.replace().
+  - Network egress & privacy: Zero network traffic during standard inventory or
+    when --offline is supplied. During live security audits (--scan or
+    interactive s), only package coordinates (name, version, ecosystem, or PURL)
+    are sent over TLS (system CA store) to https://api.osv.dev/v1/*. Hostnames,
+    IP addresses, file paths, and credentials never leave the host.
+  - Secret handling: Local hygiene checks (~/.npmrc, MCP configs) inspect only
+    file permissions and package-pinning structure; tokens and secrets are never
+    logged, displayed, or exported.
+
+Exit Codes:
+  - 0: Normal completion (interactive TUI, static report, JSON, or export).
+  - 1: Export I/O failure or unrecoverable runtime error.
+"""
+
+VERSION = "1.2.0"
 
 import argparse
 import csv
@@ -39,6 +66,9 @@ from pathlib import Path
 # ncrush UIUX — Adaptive Palette, Display-Width, Box-Drawing & Breathing ⬡/⬢
 ################################################################################
 
+# Adaptive 256-color semantic palettes for dark and light terminals.
+# Primary text uses native default foreground (\033[39m) for universal legibility.
+# SIG_LO..SIG_HI bound the subtle border-toned breathing ⬡/⬢ marker luminance.
 THEME_DARK = {
     'RED':       '\033[38;5;203m',
     'GREEN':     '\033[38;5;150m',
@@ -74,11 +104,19 @@ BOLD      = '\033[1m'
 DIM       = '\033[2m'
 RESET     = '\033[0m'
 
+# Strip ANSI CSI SGR/cursor escape sequences when measuring terminal cell widths.
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
+# 10-frame 1-cell-wide Braille spinner (Unicode EAW 'N' — zero box alignment risk).
 SPINNER_FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
+# Extract the first semver-like token (e.g. "v22.14.0", "1.2.3-ubuntu1") from CLI banners.
 SEMVER_RE = re.compile(r'(?:v|version\s+)?(\d+\.\d+(?:\.\d+)?(?:[-+~._][A-Za-z0-9.+-]+)?)', re.I)
+# Passively parse script version declarations (VERSION = "x.y.z") without executing files.
 SCRIPT_VER_RE = re.compile(r'''^\s*(?:__version__|VERSION)\s*=\s*['"]([^'"]+)['"]''')
 
+# RFC 4180 CSV schema for `.sbom` inventory exports (compatible with OSV/Syft/Grype intake).
+# Columns: package identity, semantic/distro version, ecosystem bucket, security category,
+# install scope (direct vs. dep), CPU arch, PURL, upstream source pkg, disk/container
+# location, package manager provenance, host identifier, and UTC ISO-8601 timestamp.
 CSV_FIELDS = (
     'name',
     'version',
@@ -94,6 +132,7 @@ CSV_FIELDS = (
     'collected_at',
 )
 
+# RFC 4180 CSV schema for `--scan -e` / interactive `[e]` security audit exports.
 AUDIT_CSV_FIELDS = (
     'severity',
     'category',
@@ -109,15 +148,40 @@ AUDIT_CSV_FIELDS = (
     'scanned_at',
 )
 
+# Canonical sort precedence for security audit findings (lower = more severe).
 SEV_RANK = {'CRITICAL': 0, 'HIGH': 1, 'MED': 2, 'INFO': 3, 'PASS': 4}
 
+# Deterministic display order for ecosystem folders in L0 Overview and sorted exports.
 ECOSYSTEM_ORDER = ('runtime', 'docker', 'npm', 'pypi', 'snap', 'flatpak', 'binary', 'lockfile', 'apt', 'rpm', 'pacman', 'brew', 'cargo')
 DEFAULT_COLLAPSED = set(ECOSYSTEM_ORDER)
 ECO_COLORS = {}
 
 
 def supports_truecolor() -> bool:
-    """True when terminal supports 24-bit SGR (38;2;r;g;b); False on macOS Terminal.app / 256-color TTYs."""
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Environment variables: TERM_PROGRAM, TERM, COLORTERM.
+
+    Objective:
+      Determine whether the active terminal emulator accurately renders 24-bit
+      ANSI RGB color escapes (38;2;r;g;b) for the pulsing ncrush signature.
+      Decision rules:
+        1. Reject Apple_Terminal and unset/'dumb' TERM immediately (False).
+        2. Accept COLORTERM in ('truecolor', '24bit') (True).
+        3. Accept known truecolor TERM_PROGRAM emulators (iTerm.app, WezTerm,
+           vscode, ghostty, Alacritty, kitty, Hyper); otherwise return False.
+
+    Output:
+      - Return (bool): True if 24-bit SGR is supported; False if 256-color
+        grayscale fallback must be used.
+      - Side Effects: None (read-only os.environ lookups).
+
+    Example Output:
+      True   # under COLORTERM='truecolor' or TERM_PROGRAM='iTerm.app'
+      False  # under TERM_PROGRAM='Apple_Terminal' or TERM='dumb'
+    """
     if os.environ.get('TERM_PROGRAM') == 'Apple_Terminal' or os.environ.get('TERM', '') in ('', 'dumb'):
         return False
     ct = os.environ.get('COLORTERM', '').lower()
@@ -129,6 +193,29 @@ def supports_truecolor() -> bool:
 
 
 def _parse_osc11_lum(resp: str):
+    """
+    Input:
+      - Parameters:
+          * resp (str): Raw ASCII reply read from a TTY after an OSC 11 query
+            (expected to contain 'rgb:R/G/B' with 1-, 2-, or 4-hex-digit channels).
+      - External Sources: None.
+
+    Objective:
+      Parse the red, green, and blue background components from an OSC 11 reply,
+      normalize each channel to [0.0, 1.0] according to its hex digit width, and
+      compute WCAG 2.x relative luminance (0.2126*R + 0.7152*G + 0.0722*B) so
+      detect_terminal_theme() can separate light (>= 0.5) from dark (< 0.5).
+
+    Output:
+      - Return (float | None): Relative luminance in [0.0, 1.0], or None if no
+        'rgb:<hex>/<hex>/<hex>' substring matches.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      0.9999999999999999  # for '\\x1b]11;rgb:ffff/ffff/ffff\\x07' (white background)
+      0.0627450980392156  # for '\\x1b]11;rgb:1010/1010/1010\\x1b\\\\' (dark background)
+      None                # for '' or malformed reply
+    """
     m = re.search(r'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)', resp)
     if not m:
         return None
@@ -137,11 +224,41 @@ def _parse_osc11_lum(resp: str):
 
 
 def detect_terminal_theme(timeout: float = 0.12) -> str:
-    """Auto-detect light vs dark via NCRUSH_THEME, live OSC 11 (tmux/screen aware), and COLORFGBG."""
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Maximum seconds to wait for an OSC 11 TTY reply
+            (default 0.12s; capped to 0.04s when TMUX is set).
+      - External Sources:
+          * Environment variables: NCRUSH_THEME, TERM, STY, TMUX, COLORFGBG.
+          * TTY I/O (optional): sys.stdin/sys.stderr or /dev/tty for OSC 11 query.
+
+    Objective:
+      Determine whether the active terminal uses a 'light' or 'dark' background
+      without polluting stdout or hanging inside multiplexers.
+      Resolution order:
+        1. NCRUSH_THEME env var ('light' or 'dark') -> immediate return (0 ms).
+        2. Live OSC 11 query ('\\033]11;?\\007') sent to stderr or /dev/tty with
+           ECHO/ICANON temporarily disabled (skipped under GNU screen/dumb TERM).
+           Relative luminance >= 0.5 -> 'light', < 0.5 -> 'dark'.
+        3. COLORFGBG background color index (7, 15, or 244..255 -> 'light').
+        4. Safe default -> 'dark'.
+
+    Output:
+      - Return (str): Exactly 'light' or 'dark'.
+      - Side Effects: Temporarily modifies TTY termios flags and writes 7-byte
+        OSC 11 query to stderr or /dev/tty; always restores termios in finally.
+
+    Example Output:
+      'dark'   # on a dark terminal or when piped/headless
+      'light'  # on a white terminal or when NCRUSH_THEME='light'
+    """
+    # Step 1: Honor explicit user override immediately (0 ms, no TTY probe).
     forced = os.environ.get('NCRUSH_THEME', '').strip().lower()
     if forced in ('dark', 'light'):
         return forced
 
+    # Step 2: Live OSC 11 background-color probe (skipped in dumb/screen sessions).
     term = os.environ.get('TERM', '')
     in_screen = bool(os.environ.get('STY')) or term.startswith('screen')
     in_tmux = bool(os.environ.get('TMUX'))
@@ -162,6 +279,7 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
         if in_fd is not None:
             old = None
             try:
+                # Temporarily disable ECHO/ICANON to read the raw OSC 11 reply without echoing it.
                 old = termios.tcgetattr(in_fd)
                 new = termios.tcgetattr(in_fd)
                 new[3] &= ~(termios.ECHO | termios.ICANON)
@@ -187,12 +305,15 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
                 if lum is not None:
                     return 'light' if lum >= 0.5 else 'dark'
             except Exception:
+                # Intentional fail-open: non-POSIX PTYs or disconnected controlling TTYs
+                # fall through safely to COLORFGBG / default dark palette.
                 pass
             finally:
                 if old is not None:
                     try:
                         termios.tcsetattr(in_fd, termios.TCSANOW, old)
                     except Exception:
+                        # Best-effort restore on TTY teardown; ignore if fd closed.
                         pass
                 if close_fd:
                     try:
@@ -200,6 +321,7 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
                     except OSError:
                         pass
 
+    # Step 3: Fallback to COLORFGBG background index heuristic, else 'dark'.
     fgbg = os.environ.get('COLORFGBG', '')
     if ';' in fgbg:
         try:
@@ -212,6 +334,28 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
 
 
 def apply_ncrush_theme(mode: str = None) -> str:
+    """
+    Input:
+      - Parameters:
+          * mode (str | None): Explicit 'dark' or 'light' override; if None or
+            any other value, delegates to detect_terminal_theme().
+      - External Sources:
+          * Module constants THEME_DARK and THEME_LIGHT (plus detect_terminal_theme()
+            external sources when mode is None).
+
+    Objective:
+      Bind all module-level ANSI color globals (RED, GREEN, YELLOW, BLUE, CYAN,
+      MAGENTA, GRAY, DARK_GRAY, WHITE, BG_SEL), breathing marker bounds (SIG_LO,
+      SIG_HI), and the ECO_COLORS mapping to the chosen high-contrast palette.
+
+    Output:
+      - Return (str): Resolved theme identifier ('dark' or 'light').
+      - Side Effects: Mutates module-level color globals and ECO_COLORS in place.
+
+    Example Output:
+      'dark'   # sets RED='\\033[38;5;203m', DARK_GRAY='\\033[38;5;238m', SIG_LO=28, SIG_HI=78
+      'light'  # sets RED='\\033[38;5;160m', DARK_GRAY='\\033[38;5;250m', SIG_LO=232, SIG_HI=168
+    """
     global RED, GREEN, YELLOW, BLUE, CYAN, MAGENTA, GRAY, DARK_GRAY, WHITE, BG_SEL, SIG_LO, SIG_HI
     chosen = mode if mode in ('dark', 'light') else detect_terminal_theme()
     pal = THEME_LIGHT if chosen == 'light' else THEME_DARK
@@ -239,20 +383,81 @@ def apply_ncrush_theme(mode: str = None) -> str:
     return chosen
 
 
+# Safe import-time default; main() re-runs apply_ncrush_theme() for live TTY detection.
 apply_ncrush_theme('dark')
 
 
 def char_width(ch: str) -> int:
+    """
+    Input:
+      - Parameters:
+          * ch (str): Single Unicode character (length 1).
+      - External Sources: Python stdlib unicodedata database.
+
+    Objective:
+      Compute the horizontal terminal column width of one Unicode code point so
+      box-drawing borders never misalign when text contains combining marks or
+      East Asian wide/fullwidth glyphs.
+
+    Output:
+      - Return (int): 0 if unicodedata.combining(ch) is non-zero; 2 if East Asian
+        width is 'W' or 'F'; 1 otherwise.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      1  # for 'a', '─', '⬡', '⠋'
+      2  # for '日', '全'
+      0  # for '\\u0301' (combining acute accent)
+    """
     if unicodedata.combining(ch):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
 
 
 def vis_len(s: str) -> int:
+    """
+    Input:
+      - Parameters:
+          * s (str): Plain text or ANSI-colored terminal string.
+      - External Sources: None.
+
+    Objective:
+      Strip all ANSI CSI escape sequences (via ANSI_RE) and sum char_width() over
+      every remaining code point to determine the exact rendered column count.
+
+    Output:
+      - Return (int): Non-negative count of visible terminal columns.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      11  # for '\\033[1m\\033[38;5;150m■ DIRECT\\033[0m   '
+      0   # for '\\033[0m'
+    """
     return sum(char_width(c) for c in ANSI_RE.sub('', s))
 
 
 def truncate_ansi(text: str, max_w: int) -> str:
+    """
+    Input:
+      - Parameters:
+          * text (str): Plain or ANSI-styled string to fit within a column budget.
+          * max_w (int): Maximum permitted visible terminal columns.
+      - External Sources: Module globals GRAY and RESET.
+
+    Objective:
+      Truncate ANSI-styled text to at most max_w visible columns without ever
+      slicing inside an escape sequence. Returns text unchanged if vis_len <= max_w,
+      returns '' if max_w <= 0, appends dimmed '..' when max_w >= 4, and always
+      terminates truncated output with RESET to prevent color bleed.
+
+    Output:
+      - Return (str): Truncated string guaranteed to satisfy vis_len(result) <= max_w.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;117mopenss\\033[38;5;245m..\\033[0m'  # truncate_ansi(f'{CYAN}openssl-3.5.5{RESET}', 8)
+      ''                                                # truncate_ansi('abc', 0)
+    """
     if max_w <= 0:
         return ''
     if vis_len(text) <= max_w:
@@ -282,6 +487,29 @@ def truncate_ansi(text: str, max_w: int) -> str:
 
 
 def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * s (str): Cell text (plain or ANSI-styled).
+          * width (int): Exact target terminal column width.
+          * align (str): Horizontal alignment ('left', 'right', or 'center').
+          * bg (str): Optional ANSI background sequence for row selection highlight.
+      - External Sources: Module global RESET.
+
+    Objective:
+      Truncate (if wider than width) or space-pad s to exactly width terminal
+      columns. When bg is non-empty, re-injects bg after every embedded RESET so
+      full-row selection bars never drop background color mid-cell.
+
+    Output:
+      - Return (str): Styled string with exact visible width == width.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'node    '                                        # pad_cell('node', 8, 'left')
+      '    node'                                        # pad_cell('node', 8, 'right')
+      '\\033[48;5;236mnode    \\033[0m'                 # pad_cell('node', 8, bg=BG_SEL)
+    """
     if vis_len(s) > width:
         s = truncate_ansi(s, width)
     pad = max(0, width - vis_len(s))
@@ -296,7 +524,32 @@ def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
 
 
 def ncrush_sig(t: float = None, animated: bool = True, truecolor: bool = None) -> str:
-    """Signature ncrush bottom-right ⬡/⬢ marker (border-toned nhex.c sigmoid pulse; 24-bit or 256-color)."""
+    """
+    Input:
+      - Parameters:
+          * t (float | None): Wave phase in radians (defaults to -time.monotonic() * 3.0).
+          * animated (bool): True for pulsing glyph; False for static dim '⬡'.
+          * truecolor (bool | None): Explicit 24-bit color override; None calls
+            supports_truecolor().
+      - External Sources:
+          * Module globals SIG_LO, SIG_HI, DARK_GRAY, RESET; monotonic clock when t is None.
+
+    Objective:
+      Render the 1-cell bottom-right ncrush signature hexagon ('⬡' on negative
+      sine half-cycle, '⬢' on positive half-cycle) using a sigmoid-shaped gray
+      intensity bounded strictly inside [SIG_LO, SIG_HI] so it blends with the
+      box border. Automatically degrades to 256-color grayscale indices (232..255)
+      when truecolor is False.
+
+    Output:
+      - Return (str): Single visible-cell ANSI-colored hexagon string.
+      - Side Effects: None (pure function when t and truecolor are explicit).
+
+    Example Output:
+      '\\033[38;5;238m⬡\\033[0m'       # animated=False (static dark theme)
+      '\\033[38;2;77;77;77m⬢\\033[0m'  # animated=True, t=1.57, truecolor=True (dark)
+      '\\033[38;5;239m⬢\\033[0m'       # animated=True, t=1.57, truecolor=False (256-color)
+    """
     if not animated:
         return f'{DARK_GRAY}⬡{RESET}'
     if t is None:
@@ -322,6 +575,36 @@ def render_junction_line(
     sig: bool = False,
     sig_animated: bool = False,
 ) -> str:
+    """
+    Input:
+      - Parameters:
+          * left_widths (list[int]): Column widths of the row directly above
+            (cuts emit '┴'; pass [] for top box border).
+          * right_widths (list[int]): Column widths of the row directly below
+            (cuts emit '┬'; pass [] for bottom box border). Shared cuts emit '┼'.
+          * left_ch (str): Left corner/tee glyph ('╭', '├', or '╰').
+          * right_ch (str): Right corner/tee glyph ('╮', '┤', or '╯').
+          * fill_ch (str): Horizontal fill glyph (default '─').
+          * col (str | None): Border ANSI color (defaults to active DARK_GRAY).
+          * indent (str): Left margin spaces prepended to the line.
+          * sig (bool): If True, replaces chars[-2] with ncrush_sig() ('...─⬡─╯').
+          * sig_animated (bool): Passed to ncrush_sig(animated=sig_animated).
+      - External Sources: Module globals DARK_GRAY and RESET.
+
+    Objective:
+      Compute the exact inner width sum(ref) + 2*len(ref) + max(0, len(ref)-1)
+      and place '┬', '┴', or '┼' at every column boundary so horizontal rules
+      connect seamlessly to vertical '│' dividers above and below.
+
+    Output:
+      - Return (str): Complete ANSI-styled horizontal box border line.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '  ╭────────────────────────────╮'  # render_junction_line([], [26], '╭', '╮')
+      '  ├──────────┬────────────────┤'  # render_junction_line([26], [8, 15], '├', '┤')
+      '  ╰──────────────────────────⬡─╯'  # render_junction_line([26], [], '╰', '╯', sig=True)
+    """
     if col is None:
         col = DARK_GRAY
     top_cuts, pos = set(), 0
@@ -350,6 +633,28 @@ def render_junction_line(
 
 
 def render_full_span_row(text: str, total_inner_w: int, col=None, indent='  ', bg: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * text (str): Banner, action, or preview string (plain or ANSI-styled).
+          * total_inner_w (int): Exact inner column width between outer '│' borders.
+          * col (str | None): Border ANSI color (defaults to active DARK_GRAY).
+          * indent (str): Left margin prefix.
+          * bg (str): Optional row selection background sequence (e.g. BG_SEL).
+      - External Sources: Module globals DARK_GRAY and RESET.
+
+    Objective:
+      Pad or truncate text to (total_inner_w - 2) columns (accounting for 1-space
+      left/right padding) and wrap it in outer '│' borders with optional full-row
+      background highlighting.
+
+    Output:
+      - Return (str): Boxed line of exact visible width len(indent) + total_inner_w + 2.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '  │ NBOM — fimbulvetr (ubuntu 26.04)     │'  # plain visual layout (with ANSI codes)
+    """
     if col is None:
         col = DARK_GRAY
     padded = pad_cell(text, max(0, total_inner_w - 2), 'left', bg=bg)
@@ -357,6 +662,29 @@ def render_full_span_row(text: str, total_inner_w: int, col=None, indent='  ', b
 
 
 def render_grid_row(cells, widths, aligns=None, col=None, indent='  ', selected: bool = False) -> str:
+    """
+    Input:
+      - Parameters:
+          * cells (list[str]): Display strings, one per table column.
+          * widths (list[int]): Target visible widths matching cells 1:1.
+          * aligns (list[str] | None): Per-column alignments (defaults to all 'left').
+          * col (str | None): Border ANSI color (defaults to active DARK_GRAY).
+          * indent (str): Left margin prefix.
+          * selected (bool): If True, applies BG_SEL across all cells and internal '│'.
+      - External Sources: Module globals DARK_GRAY, BG_SEL, RESET.
+
+    Objective:
+      Pad each cell via pad_cell() to its assigned width, join columns with
+      1-space padding and '│' dividers, and wrap the row in outer '│' borders
+      guaranteeing zero horizontal drift across the table.
+
+    Output:
+      - Return (str): ANSI-styled multi-column table row string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '  │ node       │ 22.24.0  │ runtime │ ■ DIRECT │ runtime  │'
+    """
     if col is None:
         col = DARK_GRAY
     aligns = aligns or ['left'] * len(cells)
@@ -367,7 +695,26 @@ def render_grid_row(cells, widths, aligns=None, col=None, indent='  ', selected:
 
 
 def find_ncrush_marker(visible_lines: list):
-    """Return 1-based (row, col) of the last visible ⬡/⬢ border marker, or None."""
+    """
+    Input:
+      - Parameters:
+          * visible_lines (list[str]): Lines currently rendered in the terminal viewport.
+      - External Sources: None.
+
+    Objective:
+      Scan visible_lines from bottom to top, strip ANSI codes, and locate the
+      rightmost '⬡' or '⬢' glyph so read_key_pulsed() can repaint that exact
+      single terminal cell via CSI row;colH without redrawing the full frame.
+
+    Output:
+      - Return (tuple[int, int] | None): 1-based (row, col) terminal cursor
+        coordinates, or None if the bottom border is scrolled out of view.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      (24, 104)  # marker on viewport row 24, column 104
+      None       # when bottom border is not visible in viewport
+    """
     for r_idx in range(len(visible_lines) - 1, -1, -1):
         plain = ANSI_RE.sub('', visible_lines[r_idx])
         for ch in ('⬡', '⬢'):
@@ -378,6 +725,30 @@ def find_ncrush_marker(visible_lines: list):
 
 
 def _parse_key_from_fd(fd: int):
+    """
+    Input:
+      - Parameters:
+          * fd (int): Readable TTY file descriptor already placed in cbreak mode.
+      - External Sources:
+          * Raw keystroke byte stream read via os.read(fd, 1) and select.select().
+
+    Objective:
+      Decode one keypress from fd, distinguishing bare ESC (no follow-up byte
+      within 40 ms) from CSI/SS3 escape sequences (arrows UP/DOWN/LEFT/RIGHT and
+      PGUP/PGDN), and normalize Enter, Space, Backspace, and Ctrl+C.
+
+    Output:
+      - Return (str): Normalized key token ('UP', 'DOWN', 'LEFT', 'RIGHT', 'PGUP',
+        'PGDN', 'ESC', 'ENTER', 'SPACE', 'BACKSPACE', 'CTRL_C') or the decoded
+        single UTF-8 character (e.g. 's', 'q', '/').
+      - Side Effects: Consumes 1 to 4 bytes from fd.
+
+    Example Output:
+      'UP'      # for bytes b'\\x1b[A'
+      'ENTER'   # for bytes b'\\r' or b'\\n'
+      'ESC'     # for lone byte b'\\x1b' followed by 40 ms idle
+      's'       # for literal byte b's'
+    """
     ch = os.read(fd, 1).decode('utf-8', errors='ignore')
     if ch == '\x1b':
         if select.select([fd], [], [], 0.04)[0]:
@@ -401,6 +772,34 @@ def _parse_key_from_fd(fd: int):
 
 
 def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None):
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Maximum wait time in seconds before returning None.
+          * marker_pos (tuple[int, int] | None): 1-based (row, col) of the ⬡/⬢
+            cell to animate at ~16 fps (60 ms tick) while idle.
+          * term_size (tuple[int, int] | None): Previous (cols, rows) to detect
+            terminal window resize events.
+      - External Sources:
+          * sys.stdin file descriptor (polled via select.select) and terminal
+            dimensions via shutil.get_terminal_size().
+
+    Objective:
+      Poll for user input or window resize in 60 ms slices until timeout expires,
+      repainting only the 1-cell bottom-right ncrush signature on each idle tick
+      so the UI stays responsive without full-screen flicker.
+
+    Output:
+      - Return (str | None): Normalized key token from _parse_key_from_fd(),
+        'RESIZE' if terminal dimensions changed, or None on timeout.
+      - Side Effects: Writes 1-cell cursor-position + glyph ANSI sequence to
+        sys.stdout every 60 ms when marker_pos is not None.
+
+    Example Output:
+      'DOWN'    # user pressed Down arrow
+      'RESIZE'  # terminal width/height changed from term_size
+      None      # 0.5s elapsed with no input or resize
+    """
     fd = sys.stdin.fileno()
     deadline = time.monotonic() + timeout
     tick = 0.06
@@ -429,19 +828,53 @@ def run_with_spinner(
     progress: bool = False,
     **kwargs,
 ):
-    """Run blocking `fn(*args, **kwargs)` with a live Braille spinner, percentage bar & active phase."""
+    """
+    Input:
+      - Parameters:
+          * label (str): Caption printed beside the Braille spinner.
+          * fn (callable): Blocking function to run (e.g. collect_sbom).
+          * *args, **kwargs: Arguments forwarded to fn.
+          * color (str | None): ANSI accent color (defaults to active CYAN).
+          * clear_screen (bool): True inside alt-screen TUI (draws on row 2);
+            False on CLI startup (hides cursor, animates current line, restores).
+          * enabled (bool): False bypasses spinner and runs fn synchronously.
+          * progress (bool): True injects thread-safe on_progress(pct, detail,
+            done, total) callback into fn to drive a 10-cell progress bar.
+      - External Sources:
+          * sys.stdout.isatty() and terminal width via shutil.get_terminal_size().
+
+    Objective:
+      Execute long-running work on a daemon thread while animating a 10-frame
+      Braille spinner + optional percentage bar + active phase label on TTYs.
+      Automatically bypasses threading and ANSI output when stdout is piped or
+      enabled is False; guarantees cursor restoration even if fn raises.
+
+    Output:
+      - Return (Any): Exact return value produced by fn(*args, **kwargs).
+      - Raises: Re-raises any BaseException captured from the worker thread.
+      - Side Effects: Writes animated ANSI spinner frames to sys.stdout while
+        running on a TTY, then clears the line and restores cursor visibility.
+
+    Example Output:
+      # Return value: exact output of fn(*args, **kwargs), e.g. telemetry dict.
+      # Live TTY line rendered while running:
+      #   '  ⠋ Scanning host inventory  ██████░░░░  62%  · docker, apt'
+    """
+    # Step 1: Bypass threading and ANSI output completely for pipes, cron, or --json.
     if not enabled or not sys.stdout.isatty():
         return fn(*args, **kwargs)
 
     if color is None:
         color = CYAN
 
+    # Step 2: Set up thread-safe progress state and spawn daemon worker thread.
     state = {'pct': None, 'detail': ''}
     state_lock = threading.Lock()
     result, err = [None], [None]
     finished = threading.Event()
 
     def _report(pct=None, detail=None, done=None, total=None):
+        """Input: pct/done/total/detail -> Objective: update shared spinner state safely -> Output: None."""
         with state_lock:
             if done is not None and total:
                 pct = int(round((done / total) * 100))
@@ -455,9 +888,12 @@ def run_with_spinner(
         call_kwargs['on_progress'] = _report
 
     def _worker():
+        """Input: closure fn/args -> Objective: run fn and capture result or exception -> Output: sets finished event."""
         try:
             result[0] = fn(*args, **call_kwargs)
         except BaseException as exc:
+            # Capture all worker exceptions (including KeyboardInterrupt/SystemExit) so
+            # the main thread always restores cursor state before re-raising.
             err[0] = exc
         finally:
             finished.set()
@@ -465,6 +901,7 @@ def run_with_spinner(
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
 
+    # Step 3: Render live Braille spinner frames until worker signals completion.
     if clear_screen:
         sys.stdout.write('\033[H\033[J')
     else:
@@ -497,6 +934,7 @@ def run_with_spinner(
                 break
             idx += 1
     finally:
+        # Step 4: Always erase the spinner line and restore cursor visibility on exit.
         if not clear_screen:
             sys.stdout.write('\033[2K\r\033[?25h')
             sys.stdout.flush()
@@ -511,6 +949,30 @@ def run_with_spinner(
 ################################################################################
 
 def run_cmd(cmd: list, timeout: float = 6.0):
+    """
+    Input:
+      - Parameters:
+          * cmd (list[str]): Explicit executable + argument vector (never a shell string).
+          * timeout (float): Hard wall-clock deadline in seconds (default 6.0s).
+      - External Sources:
+          * Current process environment os.environ (cloned with LC_ALL='C') and
+            child process stdout/stderr streams.
+
+    Objective:
+      Run an external read-only command safely with shell=False (eliminating
+      shell metacharacter injection), forced LC_ALL=C (guaranteeing English
+      output parsing on localized hosts such as ja_JP.UTF-8), and a hard timeout.
+      Never raises on missing binaries, permission errors, or timeouts.
+
+    Output:
+      - Return (tuple[int, str, str]): (returncode, stdout, stderr) on completion,
+        or (-1, '', '') if OSError or subprocess.SubprocessError occurs.
+      - Side Effects: Spawns one bounded read-only child process.
+
+    Example Output:
+      (0, 'v22.24.0\\n', '')  # run_cmd(['node', '--version'])
+      (-1, '', '')            # binary missing, permission denied, or timed out
+    """
     try:
         res = subprocess.run(
             cmd,
@@ -526,6 +988,45 @@ def run_cmd(cmd: list, timeout: float = 6.0):
 
 
 def get_os_info() -> dict:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Python stdlib OS/host probes: platform.system(), platform.release(),
+            platform.machine(), socket.gethostname().
+          * File (Linux, optional): /etc/os-release (UTF-8 KEY=VALUE lines;
+            keys parsed: ID, PRETTY_NAME, VERSION_ID).
+
+    Objective:
+      Build the authoritative host identity record used to tag every SBOM row,
+      qualify apt/rpm PURLs (?distro=<id>-<version>), select the OSV.dev distro
+      ecosystem (Ubuntu:<ver> / Debian:<ver>), and generate export filenames.
+      Processing rules:
+        1. Seed portable defaults from platform/socket (works on macOS, BSD, containers).
+        2. If /etc/os-release exists, parse non-comment KEY=VALUE lines, strip
+           surrounding quotes, and override id (lowercased), pretty, and version.
+        3. On OSError reading /etc/os-release, retain the seeded defaults safely.
+
+    Output:
+      - Return (dict[str, str]): Always contains all 6 keys:
+          * id (str): Lowercase OS/distro slug (e.g. 'ubuntu', 'debian', 'darwin').
+          * pretty (str): Human-readable OS name and release string.
+          * version (str): Distro VERSION_ID on Linux, or kernel release fallback.
+          * kernel (str): Raw kernel release from platform.release().
+          * arch (str): Machine architecture from platform.machine().
+          * host (str): Local hostname from socket.gethostname().
+      - Side Effects: Read-only open/read of /etc/os-release if present.
+
+    Example Output:
+      {
+          'id': 'ubuntu',
+          'pretty': 'Ubuntu 26.04 LTS',
+          'version': '26.04',
+          'kernel': '7.0.0-48-generic',
+          'arch': 'x86_64',
+          'host': 'fimbulvetr',
+      }
+    """
     info = {
         'id': platform.system().lower(),
         'pretty': f'{platform.system()} {platform.release()}',
@@ -551,6 +1052,36 @@ def get_os_info() -> dict:
 
 
 def make_purl(ecosystem: str, name: str, version: str, arch: str = '', distro: str = 'linux', distro_ver: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * ecosystem (str): Ecosystem slug ('apt', 'rpm', 'npm', 'pypi', 'docker',
+            'cargo', 'snap', 'flatpak', 'brew', 'pacman', 'runtime', 'binary', 'lockfile').
+          * name (str): Raw package name (may include @scope/ for npm or repo/image).
+          * version (str): Package version ('unknown' or '' omits @version suffix).
+          * arch (str): Optional CPU architecture qualifier for apt/rpm PURLs.
+          * distro (str): Linux distro ID (default 'linux') for deb/rpm namespace.
+          * distro_ver (str): Distro release version (e.g. '26.04') for ?distro=.
+      - External Sources: None.
+
+    Objective:
+      Format a purl-spec compliant Package URL (PURL) for automated CVE matching
+      (OSV.dev, Grype, Trivy, Syft). Applies ecosystem-specific normalization:
+      PEP 503 lowercasing/hyphens for PyPI, percent-encoding of @scope for npm,
+      slash-preserved path encoding for Docker, and ?arch=&distro= qualifiers on
+      deb/rpm packages so distro-backported security patches resolve accurately.
+
+    Output:
+      - Return (str): Canonical PURL string starting with 'pkg:'.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'pkg:deb/ubuntu/openssl@3.5.5?arch=amd64&distro=ubuntu-26.04'  # apt
+      'pkg:npm/%40scope/pkg@1.2.3'                                   # scoped npm
+      'pkg:pypi/pyyaml@6.0.2'                                        # pypi
+      'pkg:docker/jellyfin/jellyfin@12.4.0'                          # docker
+      'pkg:generic/node@22.24.0'                                     # runtime
+    """
     clean_name = (name or '').strip()
     clean_ver = (version or '').strip()
     enc_ver = urllib.parse.quote(clean_ver, safe='.-_+') if clean_ver and clean_ver != 'unknown' else ''
@@ -593,6 +1124,31 @@ def make_purl(ecosystem: str, name: str, version: str, arch: str = '', distro: s
 
 
 def classify_category(name: str, section: str = '', ecosystem: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * name (str): Package, container image, or binary name.
+          * section (str): Optional OS package manager section (e.g. 'libs', 'net').
+          * ecosystem (str): Optional ecosystem slug (e.g. 'docker', 'apt', 'npm').
+      - External Sources: None.
+
+    Objective:
+      Assign one deterministic security/functional domain by evaluating priority
+      keyword rules (docker -> crypto -> container -> database -> web -> network
+      -> runtime -> media -> library -> system -> cli -> section fallbacks -> 'other').
+      Security-exposed domains drive HIGH vs. MED severity escalation for pending
+      APT security updates inside run_security_audit().
+
+    Output:
+      - Return (str): One of 'container', 'crypto', 'database', 'web', 'network',
+        'runtime', 'media', 'library', 'system', 'cli', or 'other'.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'crypto'     # classify_category('openssl', 'utils', 'apt')
+      'network'    # classify_category('tailscale', 'net', 'apt')
+      'container'  # classify_category('jellyfin/jellyfin', '', 'docker')
+    """
     n = (name or '').lower()
     sec = (section or '').lower()
 
@@ -628,6 +1184,28 @@ def classify_category(name: str, section: str = '', ecosystem: str = '') -> str:
 
 
 def extract_version_text(text: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * text (str): Raw single- or multi-line stdout/stderr banner from a
+            version probe (e.g. 'curl 8.18.0 ...\\nOpenSSL/3.5.5 ...').
+      - External Sources: Module regex constant SEMVER_RE.
+
+    Objective:
+      Extract the primary tool version string by matching SEMVER_RE on line 1
+      first (preventing false capture of bundled library versions on later lines),
+      falling back to a full-text SEMVER_RE match, and finally to the first 40
+      characters of line 1 if no numeric version token exists.
+
+    Output:
+      - Return (str): Normalized version string, or '' when text is empty.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '22.24.0'  # extract_version_text('v22.24.0\\n')
+      '8.18.0'   # extract_version_text('curl 8.18.0 (x86_64)\\nOpenSSL/3.5.5')
+      ''         # extract_version_text('')
+    """
     if not text:
         return ''
     first = text.strip().splitlines()[0].strip()
@@ -654,6 +1232,54 @@ def make_pkg(
     summary: str = '',
     distro_ver: str = '',
 ) -> dict:
+    """
+    Input:
+      - Parameters:
+          * name (str): Package, runtime, container image, or binary name.
+          * version (str): Installed version string (blank defaults to 'unknown').
+          * ecosystem (str): Ecosystem bucket ('runtime', 'apt', 'docker', etc.).
+          * scope (str): 'direct' (explicit/manual install) or 'dep' (auto dep).
+          * arch (str): Target CPU architecture (blank defaults to platform.machine()).
+          * source (str): Upstream/source package name (blank defaults to name).
+          * location (str): Filesystem path or container:// URI (blank defaults to '-').
+          * installed_via (str): Collector provenance tag (e.g. 'dpkg-query').
+          * host (str): Hostname where inventory was gathered.
+          * collected_at (str): UTC ISO-8601 timestamp string.
+          * distro (str): OS distro ID for PURL generation (default 'linux').
+          * category (str): Explicit category override; blank calls classify_category().
+          * summary (str): Optional short description or container state string.
+          * distro_ver (str): OS release version for ?distro= PURL qualifier.
+      - External Sources: platform.machine() only when arch is empty.
+
+    Objective:
+      Build the single canonical SBOM record dictionary shared by all collectors,
+      filters, renderers, audit checks, and RFC 4180 CSV exports (CSV_FIELDS +
+      internal 'id' and 'summary' fields).
+
+    Output:
+      - Return (dict[str, str]): 14-key package dictionary (id, name, version,
+        ecosystem, category, scope, arch, purl, source, location, installed_via,
+        host, collected_at, summary).
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'id': 'apt:openssl:3.5.5-0ubuntu1',
+          'name': 'openssl',
+          'version': '3.5.5-0ubuntu1',
+          'ecosystem': 'apt',
+          'category': 'crypto',
+          'scope': 'direct',
+          'arch': 'amd64',
+          'purl': 'pkg:deb/ubuntu/openssl@3.5.5-0ubuntu1?arch=amd64&distro=ubuntu-26.04',
+          'source': 'openssl',
+          'location': '/var/lib/dpkg/status',
+          'installed_via': 'dpkg-query',
+          'host': 'fimbulvetr',
+          'collected_at': '2026-12-19T01:00:00Z',
+          'summary': 'Secure Sockets Layer toolkit',
+      }
+    """
     ver = (version or 'unknown').strip()
     cat = category or classify_category(name, summary, ecosystem)
     purl = make_purl(ecosystem, name, ver, arch=arch, distro=distro, distro_ver=distro_ver)
@@ -679,6 +1305,8 @@ def make_pkg(
 # Host & Ecosystem Collectors (Parallel, Fast, Safe)
 ################################################################################
 
+# Strictly read-only version probes (name, argv, category) executed with shell=False.
+# Each entry is checked via shutil.which() before invocation so missing tools are skipped.
 RUNTIME_PROBES = (
     ('node',         ['node', '--version'],         'runtime'),
     ('npm',          ['npm', '--version'],          'runtime'),
@@ -722,12 +1350,40 @@ RUNTIME_PROBES = (
 
 
 def collect_runtimes(os_info: dict, collected_at: str) -> list:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Subprocesses (read-only, PATH-resolved): `ldd --version` plus every
+            allowlisted probe in RUNTIME_PROBES whose binary exists on PATH
+            (e.g. node, python3, docker, tailscale, openssl, git, curl, nginx).
+
+    Objective:
+      Produce the core host runtime inventory: always record the OS release and
+      kernel from os_info, probe glibc via ldd if present, then probe all
+      available RUNTIME_PROBES concurrently (8 worker threads, 3.0s timeout each)
+      and normalize each first-line version via extract_version_text().
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='runtime'
+        and scope='direct'. Missing binaries or non-zero empty probes are omitted.
+      - Side Effects: Executes read-only --version/-V subprocesses via run_cmd().
+
+    Example Output:
+      [
+          {'id': 'runtime:ubuntu:26.04', 'name': 'ubuntu', 'version': '26.04', 'ecosystem': 'runtime', 'scope': 'direct', 'purl': 'pkg:generic/ubuntu@26.04', ...},
+          {'id': 'runtime:linux-kernel:7.0.0-48-generic', 'name': 'linux-kernel', 'version': '7.0.0-48-generic', ...},
+          {'id': 'runtime:node:22.24.0', 'name': 'node', 'version': '22.24.0', 'location': '/usr/local/bin/node', 'purl': 'pkg:generic/node@22.24.0', ...},
+      ]
+    """
     pkgs = []
     host = os_info['host']
     arch = os_info['arch']
     distro = os_info['id']
 
-    # OS & Linux Kernel
+    # Step 1: Record OS release, kernel version, and glibc baseline entries.
     pkgs.append(make_pkg(
         name=os_info['id'],
         version=os_info['version'],
@@ -759,7 +1415,6 @@ def collect_runtimes(os_info: dict, collected_at: str) -> list:
         summary=f'{platform.system()} {platform.release()} ({arch})',
     ))
 
-    # glibc via ldd
     ldd_path = shutil.which('ldd')
     if ldd_path:
         _, out, err = run_cmd([ldd_path, '--version'], timeout=2.0)
@@ -781,7 +1436,9 @@ def collect_runtimes(os_info: dict, collected_at: str) -> list:
                 summary=(out or err).splitlines()[0].strip() if (out or err) else '',
             ))
 
+    # Step 2: Probe every allowlisted runtime binary found on PATH concurrently.
     def probe_one(entry):
+        """Input: (name, argv, cat) -> Objective: run version probe if on PATH -> Output: package dict or None."""
         name, cmd, cat = entry
         exe = shutil.which(cmd[0])
         if not exe:
@@ -818,19 +1475,58 @@ def collect_runtimes(os_info: dict, collected_at: str) -> list:
 
 
 def collect_apt(os_info: dict, collected_at: str) -> list:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Subprocess (optional): `apt-mark showmanual` (5.0s timeout).
+          * Subprocess (required): `dpkg-query -W -f=<tab-delimited>` (10.0s timeout).
+
+    Objective:
+      Enumerate every Debian/Ubuntu package whose dpkg Status contains
+      'installed', distinguish manually installed packages (scope='direct') from
+      auto-installed dependencies (scope='dep') using apt-mark, preserve upstream
+      Source package names for OSV distro matching, and emit distro-qualified
+      pkg:deb PURLs (?arch=&distro=). Returns [] immediately if dpkg-query is absent.
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='apt',
+        installed_via='dpkg-query', and location='/var/lib/dpkg/status'.
+      - Side Effects: Executes up to 2 read-only local subprocesses via run_cmd().
+
+    Example Output:
+      [
+          {
+              'id': 'apt:openssl:3.5.5-0ubuntu1',
+              'name': 'openssl',
+              'version': '3.5.5-0ubuntu1',
+              'ecosystem': 'apt',
+              'scope': 'direct',
+              'arch': 'amd64',
+              'source': 'openssl',
+              'purl': 'pkg:deb/ubuntu/openssl@3.5.5-0ubuntu1?arch=amd64&distro=ubuntu-26.04',
+              ...
+          }
+      ]
+    """
     if not shutil.which('dpkg-query'):
         return []
+    # Step 1: Collect set of manually installed package names for direct vs. dep tagging.
     manual = set()
     if shutil.which('apt-mark'):
         rc_m, out_m, _ = run_cmd(['apt-mark', 'showmanual'], timeout=5.0)
         if rc_m == 0:
             manual = {ln.strip() for ln in out_m.splitlines() if ln.strip()}
 
+    # Step 2: Query installed packages in deterministic tab-delimited format.
     fmt = '${Package}\t${Version}\t${Architecture}\t${Status}\t${Section}\t${Source}\t${binary:Summary}\n'
     rc, out, _ = run_cmd(['dpkg-query', '-W', f'-f={fmt}'], timeout=10.0)
     if rc != 0:
         return []
 
+    # Step 3: Filter to active 'installed' records and build normalized SBOM rows.
     pkgs = []
     host = os_info['host']
     distro = os_info['id']
@@ -865,6 +1561,41 @@ def collect_apt(os_info: dict, collected_at: str) -> list:
 
 
 def collect_npm_global(os_info: dict, collected_at: str) -> list:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Primary subprocess: `npm list -g --depth=0 --json` (8.0s timeout).
+          * Fallback subprocess + files: `npm root -g` (4.0s timeout) and
+            <root>/<pkg>/package.json or <root>/@scope/<pkg>/package.json.
+
+    Objective:
+      Inventory all top-level globally installed npm packages (including scoped
+      @org/pkg namespaces). Parses JSON stdout from `npm list -g` even when npm
+      exits non-zero for peer-dependency warnings; falls back to passively
+      reading package.json files under `npm root -g` if JSON output is empty.
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='npm',
+        scope='direct', arch='noarch', installed_via='npm-global'. Returns [] if
+        npm is not on PATH.
+      - Side Effects: Runs 1-2 read-only npm commands and reads package.json on fallback.
+
+    Example Output:
+      [
+          {
+              'id': 'npm:@anthropic-ai/claude-code:1.0.2',
+              'name': '@anthropic-ai/claude-code',
+              'version': '1.0.2',
+              'ecosystem': 'npm',
+              'scope': 'direct',
+              'purl': 'pkg:npm/%40anthropic-ai/claude-code@1.0.2',
+              ...
+          }
+      ]
+    """
     npm_exe = shutil.which('npm')
     if not npm_exe:
         return []
@@ -873,6 +1604,7 @@ def collect_npm_global(os_info: dict, collected_at: str) -> list:
     host = os_info['host']
     distro = os_info['id']
 
+    # Step 1: Primary path — parse JSON dependency tree from `npm list -g`.
     rc, out, _ = run_cmd([npm_exe, 'list', '-g', '--depth=0', '--json'], timeout=8.0)
     if out.strip().startswith('{'):
         try:
@@ -902,7 +1634,7 @@ def collect_npm_global(os_info: dict, collected_at: str) -> list:
         except json.JSONDecodeError:
             pass
 
-    # Fallback: scan `npm root -g` directory directly if npm list returned empty
+    # Step 2: Fallback path — passively inspect package.json under `npm root -g`.
     if not pkgs:
         rc2, root_out, _ = run_cmd([npm_exe, 'root', '-g'], timeout=4.0)
         root_dir = Path(root_out.strip()) if rc2 == 0 and root_out.strip() else None
@@ -943,6 +1675,42 @@ def collect_npm_global(os_info: dict, collected_at: str) -> list:
 
 
 def collect_pypi(os_info: dict, collected_at: str) -> list:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Python stdlib importlib.metadata.distributions() scanning site-packages
+            and dist-info/egg-info directories on sys.path (including optional
+            PEP 376 INSTALLER files).
+
+    Objective:
+      Enumerate installed Python packages in-process (zero pip subprocess cost),
+      deduplicate by (lowercase name, version), and classify scope='direct' when
+      installed via pip/uv/pipx/poetry/pdm or under ~/.local/, /usr/local/, or a
+      venv, vs. scope='dep' for OS-managed system Python packages. Corrupted
+      individual dist-info entries are skipped rather than aborting the scan.
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='pypi',
+        arch='noarch', and PEP 503 normalized pkg:pypi PURLs.
+      - Side Effects: Read-only filesystem metadata reads on sys.path.
+
+    Example Output:
+      [
+          {
+              'id': 'pypi:PyYAML:6.0.2',
+              'name': 'PyYAML',
+              'version': '6.0.2',
+              'ecosystem': 'pypi',
+              'scope': 'direct',
+              'purl': 'pkg:pypi/pyyaml@6.0.2',
+              'installed_via': 'python-pip',
+              ...
+          }
+      ]
+    """
     pkgs = []
     seen = set()
     host = os_info['host']
@@ -965,6 +1733,7 @@ def collect_pypi(os_info: dict, collected_at: str) -> list:
             try:
                 installer = (dist.read_text('INSTALLER') or '').strip().lower()
             except Exception:
+                # Intentional fail-open: PEP 376 INSTALLER file is optional on distro packages.
                 pass
 
             is_user_or_pip = (
@@ -991,13 +1760,54 @@ def collect_pypi(os_info: dict, collected_at: str) -> list:
                 summary=summary,
             ))
         except Exception:
+            # Intentional fail-open: skip individual corrupted/unreadable dist-info metadata
+            # so one broken wheel cannot abort enumeration of the remaining Python packages.
             continue
     return pkgs
 
 
 def collect_docker(os_info: dict, collected_at: str) -> list:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Subprocesses (read-only): `docker ps -a --format {{json .}}`,
+            `docker images --no-trunc --format {{json .}}`, and one batched
+            `docker image inspect <refs...>` (capped at 80 unique refs).
+
+    Objective:
+      Inventory all Docker containers (scope='direct', location='container://<name>')
+      and unused local images (scope='dep', location='image://<short-id>'). Uses
+      a single batched `docker image inspect` to resolve exact OCI labels
+      (org.opencontainers.image.version / org.label-schema.version / version) so
+      floating :latest containers report their actual software version. Returns []
+      gracefully when docker is missing or the daemon socket is inaccessible.
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='docker'
+        and category='container'.
+      - Side Effects: Runs at most 3 read-only docker CLI queries via run_cmd().
+
+    Example Output:
+      [
+          {
+              'id': 'docker:lscr.io/linuxserver/jellyfin:12.4.0',
+              'name': 'lscr.io/linuxserver/jellyfin',
+              'version': '12.4.0',
+              'ecosystem': 'docker',
+              'scope': 'direct',
+              'location': 'container://jellyfin',
+              'purl': 'pkg:docker/lscr.io/linuxserver/jellyfin@12.4.0',
+              'summary': 'container:jellyfin (running)',
+              ...
+          }
+      ]
+    """
     if not shutil.which('docker'):
         return []
+    # Step 1: Query container list and local image list in JSON-lines format.
     rc_ps, out_ps, _ = run_cmd(['docker', 'ps', '-a', '--format', '{{json .}}'], timeout=6.0)
     rc_im, out_im, _ = run_cmd(['docker', 'images', '--no-trunc', '--format', '{{json .}}'], timeout=6.0)
     if rc_ps != 0 and rc_im != 0:
@@ -1021,7 +1831,7 @@ def collect_docker(os_info: dict, collected_at: str) -> list:
             except json.JSONDecodeError:
                 pass
 
-    # Batch-inspect unique image refs for OCI version labels & arch in one call
+    # Step 2: Batch-inspect up to 80 unique image refs for OCI version labels & arch.
     inspect_refs = OrderedDict()
     for c in containers:
         if c.get('Image'):
@@ -1064,6 +1874,7 @@ def collect_docker(os_info: dict, collected_at: str) -> list:
             except json.JSONDecodeError:
                 pass
 
+    # Step 3: Emit container records (scope='direct'), then unused local images (scope='dep').
     pkgs = []
     host = os_info['host']
     distro = os_info['id']
@@ -1128,6 +1939,40 @@ def collect_docker(os_info: dict, collected_at: str) -> list:
 
 
 def collect_snap_and_flatpak(os_info: dict, collected_at: str) -> list:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Subprocesses (optional): `snap list` (5.0s timeout) and
+            `flatpak list --app --columns=application,version,branch,origin` (5.0s).
+
+    Objective:
+      Enumerate sandboxed Snap packages (skipping header row 0) and Flatpak
+      applications when their CLIs exist on PATH, tagging all entries as
+      scope='direct' with channel/revision or remote-origin metadata in summary.
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='snap' or
+        'flatpak' (empty list if neither manager is installed).
+      - Side Effects: Executes up to 2 read-only list commands via run_cmd().
+
+    Example Output:
+      [
+          {
+              'id': 'snap:firefox:135.0',
+              'name': 'firefox',
+              'version': '135.0',
+              'ecosystem': 'snap',
+              'scope': 'direct',
+              'location': '/snap/firefox/5678',
+              'purl': 'pkg:generic/snap/firefox@135.0',
+              'summary': 'rev 5678 · channel latest/stable',
+              ...
+          }
+      ]
+    """
     pkgs = []
     host = os_info['host']
     arch = os_info['arch']
@@ -1184,15 +2029,61 @@ def collect_snap_and_flatpak(os_info: dict, collected_at: str) -> list:
 
 
 def collect_local_binaries(os_info: dict, collected_at: str, known_names: set) -> list:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+          * known_names (set[str]): Runtime names already captured by
+            collect_runtimes() so they are not duplicated under ecosystem='binary'.
+      - External Sources:
+          * Directories: /usr/local/bin and ~/.local/bin (executable files only).
+          * File headers: First 4,096 bytes of each non-ELF script (passive read).
+          * Subprocesses (strict allowlist): `<path> --version` ONLY for names in
+            safe_version_bins = {'n', 'agy', 'rustic', 'duviz', 'bb', 'yt-dlp'}.
+
+    Objective:
+      Inventory standalone local executables without executing untrusted binaries:
+        1. Skip hidden files, __pycache__, backup suffixes (.old/.bak/~), and
+           any name already in known_names.
+        2. Read first 4 KiB passively; for non-ELF scripts, parse VERSION or
+           __version__ via SCRIPT_VER_RE and record the shebang line.
+        3. If still unversioned and name is in safe_version_bins, run --version
+           (2.0s timeout).
+        4. Otherwise tag version as UTC file mtime ('local-YYYY-MM-DD').
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='binary',
+        scope='direct', and resolved realpath in location.
+      - Side Effects: Read-only stat/head reads; bounded --version execution
+        strictly restricted to safe_version_bins.
+
+    Example Output:
+      [
+          {
+              'id': 'binary:dockver:2.6.1',
+              'name': 'dockver',
+              'version': '2.6.1',
+              'ecosystem': 'binary',
+              'scope': 'direct',
+              'location': '/mnt/shin6/git/dockver/dockver.py',
+              'installed_via': 'bin:/home/hu5h/.local/bin',
+              'purl': 'pkg:generic/dockver@2.6.1',
+              ...
+          }
+      ]
+    """
     pkgs = []
     host = os_info['host']
     arch = os_info['arch']
     distro = os_info['id']
     seen = set(known_names)
 
+    # Step 1: Define explicit read-only allowlist and target local bin directories.
     safe_version_bins = {'n', 'agy', 'rustic', 'duviz', 'bb', 'yt-dlp'}
     scan_dirs = [Path('/usr/local/bin'), Path.home() / '.local' / 'bin']
 
+    # Step 2: Walk each bin directory, extract version passively, and record package.
     for d in scan_dirs:
         if not d.is_dir():
             continue
@@ -1261,7 +2152,40 @@ def collect_local_binaries(os_info: dict, collected_at: str, known_names: set) -
 
 
 def collect_extra_pkg_managers(os_info: dict, collected_at: str) -> list:
-    """Portable collectors for non-Debian hosts (RPM, Pacman, Homebrew, Cargo)."""
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Optional subprocesses: `rpm -qa --qf ...` (skipped if dpkg-query
+            exists), `pacman -Q` + `pacman -Qe`, `brew list --versions`.
+          * Optional file: ~/.cargo/.crates.toml (passive line parse).
+
+    Objective:
+      Provide portable SBOM discovery for RHEL/Fedora (rpm), Arch Linux (pacman
+      with explicit vs. dep scope via -Qe), macOS/Linuxbrew (brew), and Cargo-
+      installed Rust binaries. Skips rpm whenever dpkg-query is present so Debian
+      hosts with the rpm utility installed are never double-counted.
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem in
+        ('rpm', 'pacman', 'brew', 'cargo'); returns [] if none are present.
+      - Side Effects: Read-only package-manager queries and ~/.cargo/.crates.toml read.
+
+    Example Output:
+      [
+          {
+              'id': 'cargo:ripgrep:14.1.1',
+              'name': 'ripgrep',
+              'version': '14.1.1',
+              'ecosystem': 'cargo',
+              'scope': 'direct',
+              'purl': 'pkg:cargo/ripgrep@14.1.1',
+              ...
+          }
+      ]
+    """
     pkgs = []
     host = os_info['host']
     arch = os_info['arch']
@@ -1306,7 +2230,35 @@ def collect_extra_pkg_managers(os_info: dict, collected_at: str) -> list:
 
 
 def collect_project_lockfiles(scan_dir: Path, os_info: dict, collected_at: str) -> list:
-    """Optional directory scan for package-lock.json / package.json / requirements.txt / go.mod."""
+    """
+    Input:
+      - Parameters:
+          * scan_dir (Path | None): Project directory supplied via --scan-dir.
+          * os_info (dict): Host OS metadata dict from get_os_info().
+          * collected_at (str): UTC ISO-8601 scan timestamp.
+      - External Sources:
+          * Optional files inside scan_dir: package-lock.json (preferred over
+            package.json), requirements.txt, and go.mod.
+
+    Objective:
+      Passively parse project-level dependency manifests so application libraries
+      can be inventoried and audited via OSV.dev without executing any build or
+      package-manager scripts. Tags single-depth node_modules entries as 'direct'
+      and nested transitive entries as 'dep'; marks unpinned requirements.txt
+      entries as version='unpinned'. Returns [] if scan_dir is None or missing.
+
+    Output:
+      - Return (list[dict]): Canonical make_pkg() dicts with ecosystem='lockfile'
+        and source set to 'npm', 'pypi', or 'go' for downstream OSV mapping.
+      - Side Effects: Read-only file reads inside scan_dir.
+
+    Example Output:
+      [
+          {'id': 'lockfile:express:4.21.2', 'name': 'express', 'version': '4.21.2', 'ecosystem': 'lockfile', 'scope': 'direct', 'source': 'npm', ...},
+          {'id': 'lockfile:requests:2.32.3', 'name': 'requests', 'version': '2.32.3', 'ecosystem': 'lockfile', 'scope': 'direct', 'source': 'pypi', ...},
+          {'id': 'lockfile:github.com/gin-gonic/gin:v1.10.0', 'name': 'github.com/gin-gonic/gin', 'version': 'v1.10.0', 'ecosystem': 'lockfile', 'scope': 'direct', 'source': 'go', ...},
+      ]
+    """
     if not scan_dir or not scan_dir.exists():
         return []
     pkgs = []
@@ -1362,6 +2314,52 @@ def collect_project_lockfiles(scan_dir: Path, os_info: dict, collected_at: str) 
 
 
 def collect_sbom(ecosystems_filter=None, scan_dir: Path = None, on_progress=None) -> dict:
+    """
+    Input:
+      - Parameters:
+          * ecosystems_filter (set[str] | None): Optional allowlist of ecosystem
+            names to keep (e.g. {'runtime', 'apt'}); None keeps all ecosystems.
+          * scan_dir (Path | None): Optional project root for lockfile parsing.
+          * on_progress (callable | None): Optional callback(done, total, detail)
+            invoked after each collector completes to update the Braille spinner.
+      - External Sources:
+          * All read-only host collectors (get_os_info, collect_runtimes,
+            collect_apt, collect_npm_global, collect_pypi, collect_docker,
+            collect_snap_and_flatpak, collect_extra_pkg_managers,
+            collect_project_lockfiles, collect_local_binaries).
+
+    Objective:
+      Orchestrate full host SBOM discovery in 4 steps:
+        1. Capture host OS metadata and UTC timestamp.
+        2. Run independent ecosystem collectors concurrently in a thread pool;
+           catch and record any failing collector in collector_errors instead
+           of silently returning an incomplete inventory.
+        3. Scan local binaries excluding already-discovered runtime names.
+        4. Apply ecosystems_filter, deduplicate by (ecosystem, lower(name),
+           version, location), and sort by (ECOSYSTEM_ORDER, direct-first, name).
+
+    Output:
+      - Return (dict): Telemetry payload with 6 guaranteed keys:
+          * os (dict): Host OS metadata from get_os_info().
+          * collected_at (str): UTC ISO-8601 timestamp.
+          * elapsed_s (float): Wall-clock scan duration in seconds.
+          * scan_dir (str): Stringified scan_dir or ''.
+          * packages (list[dict]): Deduplicated, sorted canonical package dicts.
+          * collector_errors (dict[str, str]): Failed collector -> 'ExcType: msg'
+            ({} when all collectors succeeded).
+      - Side Effects: Spawns worker threads executing read-only host probes.
+
+    Example Output:
+      {
+          'os': {'id': 'ubuntu', 'pretty': 'Ubuntu 26.04 LTS', 'version': '26.04', 'kernel': '7.0.0-48-generic', 'arch': 'x86_64', 'host': 'fimbulvetr'},
+          'collected_at': '2026-12-19T01:00:00Z',
+          'elapsed_s': 1.84,
+          'scan_dir': '',
+          'packages': [{'id': 'runtime:node:22.24.0', 'name': 'node', 'version': '22.24.0', ...}],
+          'collector_errors': {},
+      }
+    """
+    # Step 1: Capture host OS metadata and define parallel ecosystem collector tasks.
     t0 = time.monotonic()
     os_info = get_os_info()
     collected_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -1394,26 +2392,38 @@ def collect_sbom(ecosystems_filter=None, scan_dir: Path = None, on_progress=None
     if on_progress:
         on_progress(done=0, total=total_steps, detail=', '.join(list(pending.values())[:5]))
 
+    # Step 2: Execute independent collectors concurrently and record any failures.
     results = {}
+    collector_errors = {}
     with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
         futs = {ex.submit(fn): name for name, fn in tasks.items()}
         for fut in as_completed(futs):
             key = futs[fut]
             try:
                 results[key] = fut.result() or []
-            except Exception:
+            except Exception as exc:
+                # Record collector failure explicitly (prevents silent incomplete SBOMs)
+                # while allowing all other healthy collectors to complete.
                 results[key] = []
+                collector_errors[key] = f'{type(exc).__name__}: {exc}'
             pending.pop(key, None)
             done_steps += 1
             if on_progress:
                 rem = ', '.join(list(pending.values())[:4]) if pending else 'local binaries'
                 on_progress(done=done_steps, total=total_steps, detail=rem)
 
+    # Step 3: Scan local binaries (depends on runtime names to avoid duplicates).
     known_runtime_names = {p['name'] for p in results.get('runtime', [])}
-    results['binary'] = collect_local_binaries(os_info, collected_at, known_runtime_names)
+    try:
+        results['binary'] = collect_local_binaries(os_info, collected_at, known_runtime_names)
+    except Exception as exc:
+        # Record failure rather than aborting the entire inventory snapshot.
+        results['binary'] = []
+        collector_errors['binary'] = f'{type(exc).__name__}: {exc}'
     if on_progress:
         on_progress(done=total_steps, total=total_steps, detail='indexing')
 
+    # Step 4: Filter, deduplicate by (ecosystem, name, version, location), and sort.
     all_pkgs = []
     seen = set()
     for bucket in ('runtime', 'docker', 'npm', 'pypi', 'snap', 'binary', 'lockfile', 'apt', 'extra'):
@@ -1435,6 +2445,7 @@ def collect_sbom(ecosystems_filter=None, scan_dir: Path = None, on_progress=None
         'elapsed_s': round(time.monotonic() - t0, 2),
         'scan_dir': str(scan_dir) if scan_dir else '',
         'packages': all_pkgs,
+        'collector_errors': collector_errors,
     }
 
 
@@ -1443,6 +2454,27 @@ def collect_sbom(ecosystems_filter=None, scan_dir: Path = None, on_progress=None
 ################################################################################
 
 def filter_packages(packages: list, direct_only: bool = False, query: str = '', eco: str = None) -> list:
+    """
+    Input:
+      - Parameters:
+          * packages (list[dict]): Canonical package dicts to filter.
+          * direct_only (bool): If True, exclude packages with scope != 'direct'.
+          * query (str): Case-insensitive substring matched against concatenated
+            name, version, ecosystem, category, purl, source, and summary.
+          * eco (str | None): Optional exact ecosystem name filter (e.g. 'apt').
+      - External Sources: None.
+
+    Objective:
+      Apply ecosystem, installation-scope, and free-text search predicates in a
+      single pass while preserving the caller's deterministic sort order.
+
+    Output:
+      - Return (list[dict]): Subset of packages satisfying all active predicates.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [{'id': 'apt:openssl:3.5.5-0ubuntu1', 'name': 'openssl', ...}]  # filter_packages(pkgs, direct_only=True, query='ssl', eco='apt')
+    """
     q = (query or '').strip().lower()
     out = []
     for p in packages:
@@ -1459,6 +2491,28 @@ def filter_packages(packages: list, direct_only: bool = False, query: str = '', 
 
 
 def group_by_ecosystem(packages: list) -> list:
+    """
+    Input:
+      - Parameters:
+          * packages (list[dict]): Canonical package dicts to group.
+      - External Sources: Module constant ECOSYSTEM_ORDER.
+
+    Objective:
+      Partition packages into per-ecosystem lists and order the resulting groups
+      by ECOSYSTEM_ORDER (unknown ecosystems placed last at rank 99) so the L0
+      Overview folders always render in a predictable sequence.
+
+    Output:
+      - Return (list[tuple[str, list[dict]]]): List of (ecosystem, pkg_list) pairs.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [
+          ('runtime', [{'name': 'node', ...}, {'name': 'python3', ...}]),
+          ('docker',  [{'name': 'lscr.io/linuxserver/jellyfin', ...}]),
+          ('apt',     [{'name': 'openssl', ...}]),
+      ]
+    """
     groups = OrderedDict()
     for p in packages:
         groups.setdefault(p['ecosystem'], []).append(p)
@@ -1467,6 +2521,25 @@ def group_by_ecosystem(packages: list) -> list:
 
 
 def default_export_path(os_info: dict, directory: Path = None) -> Path:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict containing 'host'.
+          * directory (Path | None): Target output directory (None uses Path.cwd()).
+      - External Sources: Local system date (datetime.now()) and Path.cwd().
+
+    Objective:
+      Construct a sanitized default SBOM export filepath replacing any characters
+      outside [A-Za-z0-9._-] in hostname with '-' so the resulting filename is
+      portable across Linux, macOS, and Windows filesystems.
+
+    Output:
+      - Return (Path): Destination Path ending in '<host>_<YYYY-MM-DD>.sbom'.
+      - Side Effects: None (pure path construction; does not touch disk).
+
+    Example Output:
+      Path('/home/hu5h/fimbulvetr_2026-12-19.sbom')
+    """
     day = datetime.now().strftime('%Y-%m-%d')
     host = re.sub(r'[^A-Za-z0-9._-]+', '-', os_info.get('host', 'host'))
     base = directory if directory is not None else Path.cwd()
@@ -1474,7 +2547,32 @@ def default_export_path(os_info: dict, directory: Path = None) -> Path:
 
 
 def export_sbom_csv(packages: list, out_path: Path) -> tuple:
-    """Atomically write packages as RFC 4180 CSV to a .sbom (or .csv) file."""
+    """
+    Input:
+      - Parameters:
+          * packages (list[dict]): Canonical package dicts to serialize.
+          * out_path (Path): Target file path; appends '.sbom' if suffix is not
+            already '.sbom' or '.csv'.
+      - External Sources:
+          * Module constant CSV_FIELDS; local filesystem at out_path.parent.
+
+    Objective:
+      Serialize packages to an RFC 4180 CSV file atomically: create parent
+      directories if needed, write UTF-8 header + rows to a same-directory temp
+      file created via tempfile.mkstemp() (mode 0600, symlink-race safe), and
+      commit via os.replace(). On any exception, unlink the temp file and return
+      the exact error string without corrupting any pre-existing target file.
+
+    Output:
+      - Return (tuple[bool, Path, int | str]):
+          * Success: (True, final_target_path, row_count)
+          * Failure: (False, final_target_path, error_message)
+      - Side Effects: Creates parent directories and atomically writes target CSV.
+
+    Example Output:
+      (True, Path('/tmp/fimbulvetr_2026-12-19.sbom'), 842)
+      (False, Path('/root/locked.sbom'), "[Errno 13] Permission denied: ...")
+    """
     target = Path(out_path)
     if target.suffix.lower() not in ('.sbom', '.csv'):
         target = Path(str(target) + '.sbom')
@@ -1490,6 +2588,7 @@ def export_sbom_csv(packages: list, out_path: Path) -> tuple:
         os.replace(tmp_name, target)
         return True, target, len(packages)
     except Exception as exc:
+        # Surface exact I/O failure to caller and remove orphaned temp file cleanly.
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -1498,6 +2597,24 @@ def export_sbom_csv(packages: list, out_path: Path) -> tuple:
 
 
 def default_audit_path(os_info: dict, directory: Path = None) -> Path:
+    """
+    Input:
+      - Parameters:
+          * os_info (dict): Host OS metadata dict containing 'host'.
+          * directory (Path | None): Target output directory (None uses Path.cwd()).
+      - External Sources: Local system date (datetime.now()) and Path.cwd().
+
+    Objective:
+      Construct a sanitized default security audit CSV filepath replacing unsafe
+      hostname characters with '-' for cross-platform filename safety.
+
+    Output:
+      - Return (Path): Destination Path ending in '<host>_audit_<YYYY-MM-DD>.csv'.
+      - Side Effects: None (pure path construction; does not touch disk).
+
+    Example Output:
+      Path('/home/hu5h/fimbulvetr_audit_2026-12-19.csv')
+    """
     day = datetime.now().strftime('%Y-%m-%d')
     host = re.sub(r'[^A-Za-z0-9._-]+', '-', os_info.get('host', 'host'))
     base = directory if directory is not None else Path.cwd()
@@ -1505,7 +2622,32 @@ def default_audit_path(os_info: dict, directory: Path = None) -> Path:
 
 
 def export_audit_csv(audit: dict, out_path: Path) -> tuple:
-    """Atomically write security audit findings as RFC 4180 CSV."""
+    """
+    Input:
+      - Parameters:
+          * audit (dict): Audit report dict returned by run_security_audit().
+          * out_path (Path): Target file path; appends '.csv' if suffix is not
+            already '.csv' or '.sbom'.
+      - External Sources:
+          * Module constant AUDIT_CSV_FIELDS; socket.gethostname() fallback if
+            audit omits 'host'; local filesystem at out_path.parent.
+
+    Objective:
+      Serialize every audit finding to an RFC 4180 CSV file atomically (mode
+      0600 tempfile.mkstemp + os.replace), mapping internal finding keys to
+      AUDIT_CSV_FIELDS and semicolon-joining multi-ID advisory lists. Unlinks
+      any temporary file cleanly on I/O failure.
+
+    Output:
+      - Return (tuple[bool, Path, int | str]):
+          * Success: (True, final_target_path, finding_count)
+          * Failure: (False, final_target_path, error_message)
+      - Side Effects: Creates parent directories and atomically writes target CSV.
+
+    Example Output:
+      (True, Path('/tmp/fimbulvetr_audit_2026-12-19.csv'), 5)
+      (False, Path('/readonly/audit.csv'), "[Errno 30] Read-only file system")
+    """
     target = Path(out_path)
     if target.suffix.lower() not in ('.csv', '.sbom'):
         target = Path(str(target) + '.csv')
@@ -1538,6 +2680,7 @@ def export_audit_csv(audit: dict, out_path: Path) -> tuple:
         os.replace(tmp_name, target)
         return True, target, len(findings)
     except Exception as exc:
+        # Surface exact I/O failure to caller and remove orphaned temp file cleanly.
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -1550,6 +2693,34 @@ def export_audit_csv(audit: dict, out_path: Path) -> tuple:
 ################################################################################
 
 def _osv_querybatch(queries: list, timeout: float = 15.0) -> list:
+    """
+    Input:
+      - Parameters:
+          * queries (list[dict]): Batch of OSV query objects (caller chunks to
+            <= 250 items per request). Empty list short-circuits without HTTP.
+          * timeout (float): Socket/HTTPS timeout in seconds (default 15.0s).
+      - External Sources:
+          * HTTPS API endpoint: POST https://api.osv.dev/v1/querybatch (validated
+            against the OS system TLS CA trust store via urllib.request).
+
+    Objective:
+      Submit a batch of package coordinates to OSV.dev and return per-query
+      vulnerability ID matches. Privacy contract: transmits ONLY package
+      name/version/ecosystem or PURL — never hostnames, IP addresses, paths,
+      or credentials. Lets network/TLS exceptions propagate to run_security_audit()
+      so offline failures are surfaced explicitly in osv_status.
+
+    Output:
+      - Return (list[dict]): OSV 'results' list aligned 1:1 with input queries
+        (each item is {} if clean or {'vulns': [{'id': ..., 'modified': ...}]}).
+      - Side Effects: One outbound HTTPS POST request to api.osv.dev.
+
+    Example Output:
+      [
+          {},
+          {'vulns': [{'id': 'USN-8469-1', 'modified': '2026-12-10T14:22:00Z'}]},
+      ]
+    """
     if not queries:
         return []
     req = urllib.request.Request(
@@ -1562,6 +2733,33 @@ def _osv_querybatch(queries: list, timeout: float = 15.0) -> list:
 
 
 def _osv_fetch_vuln(vuln_id: str, timeout: float = 6.0) -> dict:
+    """
+    Input:
+      - Parameters:
+          * vuln_id (str): OSV advisory ID (e.g. 'GHSA-xxxx-xxxx-xxxx', 'USN-8469-1').
+          * timeout (float): Socket/HTTPS timeout in seconds (default 6.0s).
+      - External Sources:
+          * HTTPS API endpoint: GET https://api.osv.dev/v1/vulns/<quoted_vuln_id>.
+
+    Objective:
+      Enrich a matched advisory ID with a human-readable summary (truncated to
+      200 chars), CVE alias list, and raw severity string (database_specific.severity
+      or first CVSS vector). Fails open to empty metadata (still preserving id) on
+      any HTTP/JSON error so a single slow lookup never hides a confirmed hit.
+
+    Output:
+      - Return (dict): Always contains keys 'id' (str), 'summary' (str),
+        'aliases' (list[str]), and 'severity' (uppercase str).
+      - Side Effects: One outbound HTTPS GET request to api.osv.dev.
+
+    Example Output:
+      {
+          'id': 'USN-8469-1',
+          'summary': 'curl vulnerabilities fixed in Ubuntu security update',
+          'aliases': ['CVE-2026-111481'],
+          'severity': 'HIGH',
+      }
+    """
     try:
         req = urllib.request.Request(
             f'https://api.osv.dev/v1/vulns/{urllib.parse.quote(vuln_id, safe=".-_")}',
@@ -1576,10 +2774,37 @@ def _osv_fetch_vuln(vuln_id: str, timeout: float = 6.0) -> dict:
             sev = d['severity'][0].get('score', '')
         return {'id': vuln_id, 'summary': summary[:200], 'aliases': aliases, 'severity': str(sev).upper()}
     except Exception:
+        # Intentional fail-open on advisory enrichment: the vulnerability ID itself is
+        # already recorded from querybatch, so missing detail text never hides a hit.
         return {'id': vuln_id, 'summary': '', 'aliases': [], 'severity': ''}
 
 
 def _norm_osv_sev(raw_sev: str, default: str = 'HIGH') -> str:
+    """
+    Input:
+      - Parameters:
+          * raw_sev (str): Qualitative OSV severity label ('CRITICAL', 'HIGH',
+            'MODERATE', 'LOW') or a CVSS v3/v4 vector string ('CVSS:3.1/...').
+          * default (str): Fallback tier returned when raw_sev is blank/unmatched.
+      - External Sources: None.
+
+    Objective:
+      Map heterogeneous OSV severity formats onto nbom's 5-tier SEV_RANK scale.
+      Rules: CRIT -> 'CRITICAL', HIGH -> 'HIGH', MOD/MED -> 'MED', LOW -> 'INFO'.
+      For raw CVSS vectors without qualitative labels, escalates network-reachable
+      high-confidentiality/integrity vectors (/AV:N/ with /C:H/ or /I:H/) to
+      'HIGH' and maps remaining CVSS vectors to 'MED'.
+
+    Output:
+      - Return (str): One of 'CRITICAL', 'HIGH', 'MED', 'INFO', or default.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'CRITICAL'  # _norm_osv_sev('CRITICAL')
+      'HIGH'      # _norm_osv_sev('CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N')
+      'MED'       # _norm_osv_sev('MODERATE')
+      'HIGH'      # _norm_osv_sev('', default='HIGH')
+    """
     s = (raw_sev or '').upper()
     if 'CRIT' in s:
         return 'CRITICAL'
@@ -1589,7 +2814,7 @@ def _norm_osv_sev(raw_sev: str, default: str = 'HIGH') -> str:
         return 'MED'
     if 'LOW' in s:
         return 'INFO'
-    # Handle CVSS v3/v4 vector string heuristically if no text severity
+    # Heuristic fallback when advisory publishes a CVSS vector without qualitative label.
     if s.startswith('CVSS:'):
         if '/AV:N/' in s and ('/C:H/' in s or '/I:H/' in s):
             return 'HIGH'
@@ -1598,7 +2823,35 @@ def _norm_osv_sev(raw_sev: str, default: str = 'HIGH') -> str:
 
 
 def parse_apt_upgradable(raw_out: str) -> dict:
-    """Parse `apt list --upgradable` into {pkg_name: {installed, candidate, security, suites}}."""
+    """
+    Input:
+      - Parameters:
+          * raw_out (str): Raw stdout from `apt list --upgradable` run under LC_ALL=C.
+      - External Sources: None.
+
+    Objective:
+      Extract every upgradable APT package line matching
+      '<pkg>/<suites> <candidate> <arch> [upgradable from: <installed>]'
+      (skipping the 'Listing...' header and non-matching lines) and set
+      security=True whenever 'security' appears in the comma-separated suites.
+
+    Output:
+      - Return (dict[str, dict]): Map of binary package name -> 6-key dict
+        {'pkg', 'suites', 'candidate', 'arch', 'installed', 'security'}.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'curl': {
+              'pkg': 'curl',
+              'suites': 'resolute-updates,resolute-security',
+              'candidate': '8.18.0-1ubuntu2.9',
+              'arch': 'amd64',
+              'installed': '8.18.0-1ubuntu2.8',
+              'security': True,
+          }
+      }
+    """
     out = {}
     pat = re.compile(r'^([^/\s]+)/(\S+)\s+(\S+)\s+(\S+)\s+\[upgradable from:\s+([^\]]+)\]')
     for ln in (raw_out or '').splitlines():
@@ -1618,6 +2871,28 @@ def parse_apt_upgradable(raw_out: str) -> dict:
 
 
 def _check_apt_security_and_pro() -> tuple:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Subprocess (optional): `apt list --upgradable` (8.0s timeout).
+          * Subprocess (optional): `pro status` (5.0s timeout, Ubuntu Pro CLI).
+
+    Objective:
+      Read the local APT upgrade cache and Ubuntu Pro ESM attachment state
+      without ever mutating system package lists (never invokes `apt update`).
+      Maps `pro status` output to False ('not attached'), True ('attached' or
+      'enabled'), or None when the `pro` CLI is absent or fails.
+
+    Output:
+      - Return (tuple[dict, bool | None]): (upgradable_map, pro_attached) where
+        upgradable_map is the dict from parse_apt_upgradable() (or {}).
+      - Side Effects: Executes up to 2 read-only local subprocesses via run_cmd().
+
+    Example Output:
+      ({'curl': {'pkg': 'curl', 'candidate': '8.18.0-1ubuntu2.9', 'security': True, ...}}, False)
+      ({}, None)  # on macOS / non-APT hosts
+    """
     upgradable = {}
     if shutil.which('apt'):
         rc, out, _ = run_cmd(['apt', 'list', '--upgradable'], timeout=8.0)
@@ -1636,19 +2911,68 @@ def _check_apt_security_and_pro() -> tuple:
 
 
 def _check_local_hygiene(telemetry: dict) -> list:
-    """Local read-only security hygiene checks (AI/MCP, npm, Tailscale SSH, Docker tags, Nextcloud KEV)."""
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM dict containing 'packages'.
+      - External Sources:
+          * File (optional): ~/.npmrc (keyword scan only; contents never echoed).
+          * Files & dir listings (optional): ~/.gemini/config/mcp_config.json,
+            ~/.claude.json, ~/.cursor/mcp.json (stat mode bits, sibling backup
+            filenames, and mcpServers command/args ONLY; env/secrets ignored).
+          * Subprocess (optional): `tailscale debug prefs` (3.0s timeout).
+          * Subprocess (optional): `docker exec -u www-data <ctr> php occ app:list`
+            (6.0s timeout) for each running Nextcloud app container validated
+            against Docker's [A-Za-z0-9][A-Za-z0-9_.-]* name grammar.
+
+    Objective:
+      Perform 4 zero-egress local security hygiene & KEV checks:
+        1. Flag missing npm release-age cooldown (min-release-age / before=).
+        2. Flag unpinned npx/uvx/bunx/pnpx MCP launchers (HIGH), group/world
+           readable MCP config files (MED), and stray editor backup files (INFO).
+        3. Flag active Tailscale SSH (RunSSH: true) for ACL review (INFO).
+        4. Flag floating Docker container tags (INFO) and enabled Nextcloud
+           Collabora richdocumentscode (CRITICAL, CISA KEV CVE-2026-110447).
+
+    Output:
+      - Return (list[dict]): List of 11-key audit finding dicts (severity,
+        source, title, component, installed, fixed, action_short, advisories,
+        summary, remediation, reference); returns [] if no issues are detected.
+      - Side Effects: Strictly read-only file/stat inspection and local CLI probes.
+
+    Example Output:
+      [
+          {
+              'severity': 'INFO',
+              'source': 'ai-npm',
+              'title': 'npm missing min-release-age',
+              'component': '~/.npmrc',
+              'installed': 'unset',
+              'fixed': 'min-release-age=7',
+              'action_short': 'set ~/.npmrc',
+              'advisories': ['SUPPLY-CHAIN'],
+              'summary': 'No npm release-age cooldown configured...',
+              'remediation': 'echo "min-release-age=7" >> ~/.npmrc',
+              'reference': 'https://docs.npmjs.com/cli/v10/using-npm/config',
+          }
+      ]
+    """
     findings = []
     pkgs = telemetry['packages']
     by_eco = {}
     for p in pkgs:
         by_eco.setdefault(p['ecosystem'], []).append(p)
 
-    # 1. npm supply-chain cooldown (~/.npmrc min-release-age)
+    # ------------------------------------------------------------------
+    # Step 1: Check npm supply-chain cooldown directive in ~/.npmrc
+    # ------------------------------------------------------------------
     if shutil.which('npm') or by_eco.get('npm'):
         npmrc = Path.home() / '.npmrc'
         has_cooldown = False
         if npmrc.is_file():
             try:
+                # Check only for cooldown directive keywords; never echo file contents
+                # because ~/.npmrc may contain registry auth tokens.
                 txt = npmrc.read_text(encoding='utf-8', errors='ignore').lower()
                 has_cooldown = ('min-release-age' in txt or 'before=' in txt)
             except OSError:
@@ -1668,7 +2992,9 @@ def _check_local_hygiene(telemetry: dict) -> list:
                 'reference': 'https://docs.npmjs.com/cli/v10/using-npm/config',
             })
 
-    # 2. AI Agent / MCP config hygiene (unpinned npx/uvx stdio servers, loose perms, backup files)
+    # ------------------------------------------------------------------
+    # Step 2: Check AI agent MCP configs (perms, stray backups, unpinned npx/uvx)
+    # ------------------------------------------------------------------
     mcp_candidates = [
         Path.home() / '.gemini' / 'config' / 'mcp_config.json',
         Path.home() / '.claude.json',
@@ -1686,6 +3012,7 @@ def _check_local_hygiene(telemetry: dict) -> list:
         try:
             real = cfg.resolve()
             st = real.stat()
+            # Flag group/world access bits (0o077) because MCP configs often hold OAuth/API secrets.
             if st.st_mode & 0o077:
                 loose_perms.append(f'{real} ({oct(st.st_mode & 0o777)})')
             parent = real.parent
@@ -1694,6 +3021,7 @@ def _check_local_hygiene(telemetry: dict) -> list:
                 for sib in parent.iterdir():
                     if real.name in sib.name and sib.name != real.name and (sib.name.startswith('#') or sib.name.endswith(('~', '.bak', '.old'))):
                         stray_backups.append(str(sib))
+            # Inspect ONLY command/args/url structure; never inspect or retain `env`/secret fields.
             data = json.loads(real.read_text(encoding='utf-8', errors='ignore'))
             servers = data.get('mcpServers') or {}
             for sname, scfg in servers.items():
@@ -1705,9 +3033,12 @@ def _check_local_hygiene(telemetry: dict) -> list:
                 args = [str(a) for a in (scfg.get('args') or [])]
                 if os.path.basename(cmd) in ('npx', 'uvx', 'bunx', 'pnpx'):
                     pkg_arg = next((a for a in args if not a.startswith('-')), '')
+                    # Scoped npm pkgs start with '@', so check '@' strictly after index 0.
                     if pkg_arg and ('@' not in pkg_arg[1:] and '==' not in pkg_arg):
                         unpinned_mcp.append(f'{sname} ({cmd} {pkg_arg})')
         except Exception:
+            # Intentional fail-open: malformed JSON or unreadable config in one AI client
+            # must not abort checks on other configs or ecosystems.
             continue
 
     if unpinned_mcp:
@@ -1753,7 +3084,9 @@ def _check_local_hygiene(telemetry: dict) -> list:
             'reference': '',
         })
 
-    # 3. Tailscale SSH exposure check
+    # ------------------------------------------------------------------
+    # Step 3: Check Tailscale SSH exposure (RunSSH: true ACL reminder)
+    # ------------------------------------------------------------------
     if shutil.which('tailscale'):
         rc_t, out_t, _ = run_cmd(['tailscale', 'debug', 'prefs'], timeout=3.0)
         if rc_t == 0 and '"RunSSH": true' in out_t:
@@ -1773,14 +3106,29 @@ def _check_local_hygiene(telemetry: dict) -> list:
                 'reference': 'https://tailscale.com/kb/1193/tailscale-ssh',
             })
 
-    # 4. Docker floating tags (:latest / single major tag) & Nextcloud richdocumentscode check (CVE-2026-110447 CISA KEV)
+    # ------------------------------------------------------------------
+    # Step 4: Check Docker floating tags & dynamic Nextcloud KEV (CVE-2026-110447)
+    #   Targets any running Nextcloud app container (excluding cron sidecars)
+    #   using read-only `occ app:list` to flag Collabora richdocumentscode.
+    # ------------------------------------------------------------------
     floating_ctrs = []
-    has_nextcloud = False
+    nextcloud_ctrs = []
     for p in by_eco.get('docker', []):
         if p['scope'] != 'direct':
             continue
-        if 'nextcloud' in p['name'].lower() and 'container://nextcloud' == p['location']:
-            has_nextcloud = True
+        loc = p.get('location') or ''
+        if 'nextcloud' in p['name'].lower() and loc.startswith('container://'):
+            cname = loc[len('container://'):].strip()
+            sum_low = (p.get('summary') or '').lower()
+            # Exclude cron sidecars and stopped containers; validate Docker container name grammar.
+            if (
+                cname
+                and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', cname)
+                and not cname.lower().endswith(('cron', '-cron', '_cron'))
+                and ('(running)' in sum_low or '(up' in sum_low or 'container:' not in sum_low)
+            ):
+                if cname not in nextcloud_ctrs:
+                    nextcloud_ctrs.append(cname)
         if p['version'] in ('latest', '1', '2', '3', '9', 'unknown'):
             floating_ctrs.append(f'{p["name"]}:{p["version"]}')
     if floating_ctrs:
@@ -1797,45 +3145,121 @@ def _check_local_hygiene(telemetry: dict) -> list:
             'remediation': 'Run dockver to inspect digests and consider pinning explicit release tags.',
             'reference': '',
         })
-    if has_nextcloud and shutil.which('docker'):
-        rc_nc, out_nc, _ = run_cmd(['docker', 'exec', '-u', 'www-data', 'nextcloud', 'php', 'occ', 'app:list'], timeout=6.0)
-        if rc_nc == 0 and 'richdocumentscode:' in out_nc:
-            m_rc = re.search(r'richdocumentscode:\s*(\S+)', out_nc)
-            rc_ver = m_rc.group(1) if m_rc else 'installed'
-            findings.append({
-                'severity': 'CRITICAL',
-                'source': 'docker',
-                'title': 'Nextcloud richdocumentscode installed',
-                'component': 'nextcloud/richdocumentscode',
-                'installed': rc_ver,
-                'fixed': '>= 26.4.303',
-                'action_short': 'patch/disable',
-                'advisories': ['CVE-2026-110447'],
-                'summary': 'Collabora Built-in CODE Server (richdocumentscode) is enabled; versions < 26.4.303 suffer pre-auth RCE (CISA KEV CVE-2026-110447). Verify version >= 26.4.303 or disable if unused.',
-                'remediation': 'docker exec -u www-data nextcloud php occ app:update richdocumentscode',
-                'reference': 'https://nvd.nist.gov/vuln/detail/CVE-2026-110447',
-            })
+    if nextcloud_ctrs and shutil.which('docker'):
+        for nc_ctr in nextcloud_ctrs:
+            rc_nc, out_nc, _ = run_cmd(['docker', 'exec', '-u', 'www-data', nc_ctr, 'php', 'occ', 'app:list'], timeout=6.0)
+            if rc_nc == 0 and 'richdocumentscode:' in out_nc:
+                m_rc = re.search(r'richdocumentscode:\s*(\S+)', out_nc)
+                rc_ver = m_rc.group(1) if m_rc else 'installed'
+                findings.append({
+                    'severity': 'CRITICAL',
+                    'source': 'docker',
+                    'title': 'Nextcloud richdocumentscode installed',
+                    'component': f'{nc_ctr}/richdocumentscode',
+                    'installed': rc_ver,
+                    'fixed': '>= 26.4.303',
+                    'action_short': 'patch/disable',
+                    'advisories': ['CVE-2026-110447'],
+                    'summary': f'Collabora Built-in CODE Server (richdocumentscode) is enabled in container {nc_ctr}; versions < 26.4.303 suffer pre-auth RCE (CISA KEV CVE-2026-110447). Verify version >= 26.4.303 or disable if unused.',
+                    'remediation': f'docker exec -u www-data {nc_ctr} php occ app:update richdocumentscode',
+                    'reference': 'https://nvd.nist.gov/vuln/detail/CVE-2026-110447',
+                })
 
     return findings
 
 
 def _certifi_uses_system_ca() -> bool:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Optional Python package `certifi` (certifi.where() resolved path).
+          * File (when resolved under /etc/ssl/certs/): system CA PEM bundle.
+
+    Objective:
+      Verify whether distro-packaged python3-certifi delegates to /etc/ssl/certs/
+      and omits revoked emSign root CAs (CVE-2026-144304 mitigation check).
+      Fails closed (returns False) if certifi is not installed, resolves outside
+      /etc/ssl/certs/, or cannot be read.
+
+    Output:
+      - Return (bool): True only when system CA delegation without 'emsign' is
+        positively confirmed; False otherwise.
+      - Side Effects: Read-only import of certifi and read of its CA PEM file.
+
+    Example Output:
+      True   # Ubuntu python3-certifi symlinked to /etc/ssl/certs/ca-certificates.crt (no emSign)
+      False  # pip-bundled certifi or certifi not installed
+    """
     try:
         import certifi  # type: ignore
         p = Path(certifi.where())
         if '/etc/ssl/certs/' in str(p.resolve()):
             return 'emsign' not in p.read_text(encoding='utf-8', errors='ignore').lower()
     except Exception:
+        # Fail closed (return False = not proven mitigated) if certifi is absent or unreadable.
         pass
     return False
 
 
 def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None) -> dict:
-    """Run live OSV.dev + APT security + Ubuntu Pro ESM + AI/supply-chain hygiene audit."""
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM dict returned by collect_sbom().
+          * offline (bool): True guarantees zero outbound HTTPS traffic to OSV.dev.
+          * on_progress (callable | None): Optional callback(pct, detail) for the
+            live Braille spinner bar.
+      - External Sources:
+          * Local probes via _check_apt_security_and_pro(), _check_local_hygiene(),
+            and _certifi_uses_system_ca().
+          * HTTPS API (only when offline=False): _osv_querybatch() in chunks of
+            250 and up to 35 concurrent _osv_fetch_vuln() enrichment calls.
+
+    Objective:
+      Execute a 6-step vulnerability and hygiene audit:
+        1. Run APT *-security/Pro and local hygiene checks concurrently.
+        2. Roll up pending APT *-security packages by upstream source package.
+        3. Batch-query OSV.dev across direct npm/cargo/pip/lockfiles and
+           deduplicated Ubuntu/Debian source packages (skipped if offline=True).
+        4. Enrich up to 35 unique OSV advisory IDs concurrently.
+        5. Assemble findings across APT security, OSV direct hits, Ubuntu Pro
+           ESM gaps, explicit SBOM collector errors, and local hygiene checks.
+        6. Append explicit PASS rows for clean checks, tally per-severity counts,
+           and sort findings by (SEV_RANK, source, lower(title)).
+
+    Output:
+      - Return (dict): 10-key audit payload:
+          * host (str), os (dict), scanned_at (str), elapsed_s (float)
+          * osv_status (str): 'ok', 'skipped (offline)', or 'offline/error (<Exc>)'
+          * osv_queries (int), pro_attached (bool | None), suppressed (list[str])
+          * counts (dict[str, int]): Keys CRITICAL, HIGH, MED, INFO, PASS
+          * findings (list[dict]): Sorted list of 11-key finding dicts
+      - Side Effects: Read-only local probes; outbound HTTPS to api.osv.dev
+        strictly gated on offline == False.
+
+    Example Output:
+      {
+          'host': 'fimbulvetr',
+          'os': {'id': 'ubuntu', 'version': '26.04', ...},
+          'scanned_at': '2026-12-19T01:00:05Z',
+          'elapsed_s': 2.84,
+          'osv_status': 'ok',
+          'osv_queries': 312,
+          'pro_attached': False,
+          'suppressed': ['python3-certifi uses /etc/ssl/certs/ca-certificates.crt (no emSign CA; CVE-2026-144304 mitigated)'],
+          'counts': {'CRITICAL': 0, 'HIGH': 1, 'MED': 1, 'INFO': 2, 'PASS': 1},
+          'findings': [{'severity': 'HIGH', 'source': 'apt-sec', 'title': 'curl (3 pkgs)', ...}],
+      }
+    """
     def _prog(pct=None, detail=None):
+        """Input: pct/detail -> Objective: forward progress to optional spinner callback -> Output: None."""
         if on_progress:
             on_progress(pct=pct, detail=detail)
 
+    # ------------------------------------------------------------------
+    # Step 1: Run local checks concurrently (APT *-security/Pro + local hygiene)
+    # ------------------------------------------------------------------
     t0 = time.monotonic()
     scanned_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     os_info = telemetry['os']
@@ -1843,7 +3267,6 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
     distro_id = (os_info.get('id') or '').lower()
     distro_ver = os_info.get('version') or ''
 
-    # Run local checks concurrently with live phase updates
     _prog(5, 'apt security, AI/MCP hygiene')
     upgradable, pro_attached = {}, False
     hygiene_findings = []
@@ -1871,7 +3294,9 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
     apt_bin_to_src = {p['name']: p['source'] for p in pkgs if p['ecosystem'] == 'apt'}
     apt_bin_to_cat = {p['name']: p['category'] for p in pkgs if p['ecosystem'] == 'apt'}
 
-    # 1. Pending APT *-security updates (rolled up cleanly by source package!)
+    # ------------------------------------------------------------------
+    # Step 2: Roll up pending APT *-security packages by upstream source package
+    # ------------------------------------------------------------------
     sec_by_src = OrderedDict()
     for bin_name, up in upgradable.items():
         if not up['security']:
@@ -1887,7 +3312,9 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
         ent['pkgs'].append(bin_name)
         ent['categories'].add(apt_bin_to_cat.get(bin_name, classify_category(bin_name, '', 'apt')))
 
-    # 2. Live OSV.dev Batch Scan (npm, direct pip, lockfiles, unique Ubuntu/Debian source pkgs)
+    # ------------------------------------------------------------------
+    # Step 3: Batch-query OSV.dev (direct npm/pip/lockfiles + distro sources)
+    # ------------------------------------------------------------------
     osv_apt_usns = {}   # (src, ver) -> set(USN/DSA IDs)
     osv_direct_hits = []  # (pkg, [vuln_ids])
 
@@ -1943,9 +3370,13 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
                             osv_apt_usns.setdefault(p['source'], {'pkg': p, 'usns': set()})['usns'].update(official)
                 _prog(25 + int((b_idx / n_batches) * 50), f'OSV.dev batch {b_idx}/{n_batches}')
         except Exception as exc:
+            # Surface OSV network/TLS/HTTP failures explicitly in audit['osv_status']
+            # so operators never mistake an offline failure for a clean vulnerability scan.
             osv_status = f'offline/error ({type(exc).__name__})'
 
-    # Fetch OSV metadata concurrently for direct hits + sample top USNs (cap at 35 requests for speed)
+    # ------------------------------------------------------------------
+    # Step 4: Concurrently enrich up to 35 unique OSV advisory IDs with details
+    # ------------------------------------------------------------------
     vuln_ids_to_fetch = OrderedDict()
     for _, vids in osv_direct_hits:
         for vid in vids[:5]:
@@ -1970,7 +3401,9 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
                 _prog(75 + int((done_v / n_vids) * 21), f'OSV advisories ({done_v}/{n_vids})')
     _prog(98, 'finalizing findings')
 
-    # Build findings from pending APT security upgrades (enriched with OSV USN IDs!)
+    # ------------------------------------------------------------------
+    # Step 5: Assemble findings (APT sec, OSV direct hits, ESM gaps, collector errors, hygiene)
+    # ------------------------------------------------------------------
     high_cats = {'network', 'crypto', 'container', 'runtime', 'web', 'database', 'system'}
     for src, ent in sec_by_src.items():
         usns = sorted((osv_apt_usns.get(src) or {}).get('usns', set()), reverse=True)
@@ -2063,9 +3496,30 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
     if _certifi_uses_system_ca():
         suppressed_notes.append('python3-certifi uses /etc/ssl/certs/ca-certificates.crt (no emSign CA; CVE-2026-144304 mitigated)')
 
+    # Surface any SBOM collector errors explicitly so partial inventories are never hidden.
+    cerrs = telemetry.get('collector_errors') or {}
+    if cerrs:
+        err_names = ', '.join(sorted(cerrs.keys()))
+        err_details = '; '.join(f'{k}: {v}' for k, v in sorted(cerrs.items()))
+        findings.append({
+            'severity': 'INFO',
+            'source': 'sbom-collector',
+            'title': f'Incomplete inventory ({len(cerrs)} collector error{"s" if len(cerrs) != 1 else ""})',
+            'component': err_names,
+            'installed': f'{len(cerrs)} failed',
+            'fixed': 'check permissions',
+            'action_short': 'inspect logs',
+            'advisories': ['COLLECTOR-ERROR'],
+            'summary': f'One or more SBOM collectors failed during inventory ({err_details}). Audit coverage for those ecosystems may be incomplete.',
+            'remediation': 'Re-run with appropriate environment/permissions or inspect failing collector.',
+            'reference': '',
+        })
+
     findings.extend(hygiene_findings)
 
-    # Always include clean PASS summary rows for clean ecosystems so user sees what was verified
+    # ------------------------------------------------------------------
+    # Step 6: Append explicit PASS rows for verified-clean checks and sort by severity
+    # ------------------------------------------------------------------
     if osv_status == 'ok' and not osv_direct_hits:
         n_npm = sum(1 for p in pkgs if p['ecosystem'] == 'npm')
         n_pip = sum(1 for p in pkgs if p['ecosystem'] == 'pypi' and p['scope'] == 'direct')
@@ -2121,6 +3575,31 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
 ################################################################################
 
 def compute_layout(term_cols: int) -> dict:
+    """
+    Input:
+      - Parameters:
+          * term_cols (int): Current terminal width in columns.
+      - External Sources: None.
+
+    Objective:
+      Compute the 5-column SBOM grid geometry clamped to an outer frame of
+      [84, 116] columns: fixed widths for ECOSYSTEM (9), SCOPE (8), and CATEGORY
+      (10), splitting remaining width ~54%/46% between PACKAGE (>= 22) and
+      VERSION (>= 16) so borders align cleanly on both narrow and ultrawide screens.
+
+    Output:
+      - Return (dict): 4-key layout dict ('headers', 'aligns', 'widths',
+        'inner_w') where inner_w == sum(widths) + 2*5 + 4.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'headers': ['PACKAGE', 'VERSION', 'ECOSYSTEM', 'SCOPE', 'CATEGORY'],
+          'aligns': ['left', 'left', 'left', 'left', 'left'],
+          'widths': [32, 29, 9, 8, 10],
+          'inner_w': 102,
+      }  # for term_cols=108
+    """
     target_outer = max(84, min(116, term_cols - 4))
     inner_w = target_outer - 2
     avail = inner_w - 14  # 5 cols * 2 padding + 4 internal separators
@@ -2142,12 +3621,47 @@ def compute_layout(term_cols: int) -> dict:
 
 
 def scope_badge(scope: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * scope (str): Package scope string ('direct' or 'dep').
+      - External Sources: Module globals GREEN, GRAY, RESET.
+
+    Objective:
+      Format package installation scope into a 1-cell status glyph plus label
+      so direct/manual installs stand out visually from auto-installed libraries.
+
+    Output:
+      - Return (str): Green '■ DIRECT' if scope == 'direct', else gray '○ DEP'.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;150m■ DIRECT\\033[0m'  # scope='direct' (dark theme)
+      '\\033[38;5;245m○ DEP\\033[0m'     # scope='dep' (dark theme)
+    """
     if scope == 'direct':
         return f'{GREEN}■ DIRECT{RESET}'
     return f'{GRAY}○ DEP{RESET}'
 
 
 def eco_badge(eco: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * eco (str): Ecosystem slug (e.g. 'runtime', 'docker', 'npm', 'apt').
+      - External Sources: Module globals ECO_COLORS, WHITE, RESET.
+
+    Objective:
+      Wrap eco in its assigned theme accent color (defaulting to WHITE for
+      unmapped ecosystems) so ecosystem columns scan quickly in tables.
+
+    Output:
+      - Return (str): ANSI-colored ecosystem label.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;111mdocker\\033[0m'  # eco='docker' (dark theme)
+    """
     col = ECO_COLORS.get(eco, WHITE)
     return f'{col}{eco}{RESET}'
 
@@ -2159,6 +3673,36 @@ def build_overview_entries(
     collapsed: set,
     interactive: bool,
 ) -> list:
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM payload from collect_sbom().
+          * direct_only (bool): True keeps only scope == 'direct' packages.
+          * query (str): Substring filter; non-empty auto-expands folded groups.
+          * collapsed (set[str]): Ecosystem names currently folded in interactive TUI.
+          * interactive (bool): True appends bottom actions; False caps large
+            OS package ecosystems (apt/rpm/pacman > 25 items) to 25 rows + 'more'.
+      - External Sources: None.
+
+    Objective:
+      Transform filtered, ecosystem-grouped packages into a flat 1:1 cursor-
+      addressable list of (entry_type, payload, meta) tuples for L0 rendering
+      and keyboard dispatch.
+
+    Output:
+      - Return (list[tuple[str, Any, dict]]): Ordered tuples with entry_type in
+        ('folder', 'pkg', 'more', 'all_pkgs', 'audit', 'export').
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [
+          ('folder', {'eco': 'runtime', 'items': [...], 'total': 24, 'direct': 24, 'dep': 0}, {'collapsed': True}),
+          ('folder', {'eco': 'docker',  'items': [...], 'total': 18, 'direct': 14, 'dep': 4}, {'collapsed': True}),
+          ('all_pkgs', [...], {}),
+          ('audit', None, {}),
+          ('export', [...], {}),
+      ]
+    """
     pkgs = filter_packages(telemetry['packages'], direct_only=direct_only, query=query)
     groups = group_by_ecosystem(pkgs)
     entries = []
@@ -2177,7 +3721,7 @@ def build_overview_entries(
         }
         entries.append(('folder', agg, {'collapsed': is_col}))
         if not is_col:
-            # In static mode, cap massive dep-heavy apt list cleanly unless direct_only or filtered
+            # In static mode, cap massive dep-heavy OS package lists so terminal output stays scannable.
             shown = items
             truncated = 0
             if not interactive and eco in ('apt', 'rpm', 'pacman') and not direct_only and not query and len(items) > 25:
@@ -2209,6 +3753,44 @@ def render_overview_card(
     last_audit: dict = None,
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM payload from collect_sbom().
+          * layout (dict): 5-column layout dict from compute_layout().
+          * direct_only (bool): Active direct-only filter indicator.
+          * query (str): Active search filter text.
+          * collapsed (set[str] | None): Folded ecosystem names (defaults to set()).
+          * cursor_idx (int): Currently selected index into entries (0-based).
+          * interactive (bool): True adds selection highlight, [a]/[s]/[e] bottom
+            action bars, 2-row context preview strip, and pulsing ⬡/⬢ border.
+          * export_target (Path | None): Target path displayed on [e] bar.
+          * last_audit (dict | None): Cached audit dict to display severity counts.
+          * indent (str): Left margin spaces.
+      - External Sources: Active theme color globals.
+
+    Objective:
+      Assemble the complete L0 Overview ncrush box in 3 steps:
+        1. Host banner + 5-column table header chrome.
+        2. Ecosystem folder rows + expanded child package rows (or empty notice).
+        3. Interactive bottom actions + 2-row preview strip (or static footer)
+           closed by the bottom-right ⬡/⬢ signature border.
+
+    Output:
+      - Return (tuple[list[str], int, list]):
+          * lines (list[str]): Rendered ANSI box lines (all exact width inner_w + len(indent) + 2).
+          * sel_line_idx (int): Line index of the selected row for viewport scrolling.
+          * entries (list[tuple]): Selectable entries from build_overview_entries().
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (
+          ['  ╭──────...──────╮', '  │ NBOM — fimbulvetr ... │', ..., '  ╰──────...────⬡─╯'],
+          5,
+          [('folder', {...}, {'collapsed': True}), ..., ('export', [...], {})],
+      )
+    """
+    # Step 1: Resolve filtered rows, host banner metadata, and top table chrome.
     if collapsed is None:
         collapsed = set()
 
@@ -2247,6 +3829,7 @@ def render_overview_card(
     lines.append(render_grid_row(hdr_cells, widths, aligns, DARK_GRAY, indent))
     lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
 
+    # Step 2: Render ecosystem folder rows and any expanded child package rows.
     grid_entries = [e for e in entries if e[0] not in ('all_pkgs', 'audit', 'export')]
     all_entry = next((e for e in entries if e[0] == 'all_pkgs'), None)
     audit_entry = next((e for e in entries if e[0] == 'audit'), None)
@@ -2295,6 +3878,8 @@ def render_overview_card(
                 ]
                 lines.append(render_grid_row(row_cells, widths, aligns, DARK_GRAY, indent, selected=is_sel))
 
+    # Step 3: Append anchored bottom actions + 2-row context preview (interactive)
+    # or concise export hint footer (static), closing with the ⬡/⬢ bottom border.
     if interactive:
         lines.append(render_junction_line(widths if grid_entries else [inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
@@ -2426,6 +4011,34 @@ def render_overview_card(
 
 
 def render_focused_pkg_view(p: dict, layout: dict, sub_idx: int = 0, status_msg=None, indent: str = '  '):
+    """
+    Input:
+      - Parameters:
+          * p (dict): Single canonical package dict from make_pkg().
+          * layout (dict): Layout dict from compute_layout().
+          * sub_idx (int): Selected index in the 3-item Package Actions menu.
+          * status_msg (tuple[bool, str] | None): Optional (ok, msg) status row.
+          * indent (str): Left margin spaces.
+      - External Sources: Active theme color globals.
+
+    Objective:
+      Render the L1 Package Detail card showing name, version, ecosystem/scope
+      badges, full PURL, summary, source, arch, location, collector provenance,
+      OSV web lookup URL, optional status banner, and 3 actionable menu items
+      ('export_eco', 'export_full', 'back').
+
+    Output:
+      - Return (tuple[list[str], int, list[tuple[str, str]]]):
+          (rendered_lines, sel_line_idx, actions).
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (
+          ['  ╭────...────╮', '  │ openssl 3.5.5 │ apt │ ■ DIRECT │ crypto │', ..., '  ╰────...──⬡─╯'],
+          14,
+          [('export_eco', 'Export apt ecosystem to .sbom CSV'), ('export_full', 'Export full host inventory to .sbom CSV'), ('back', 'Back to previous view')],
+      )
+    """
     inner_w = layout['inner_w']
     lines = []
     sel_line_idx = 0
@@ -2492,6 +4105,39 @@ def render_focused_eco_view(
     status_msg=None,
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * eco (str): Single ecosystem name (e.g. 'apt') or 'all' for flat view.
+          * telemetry (dict): Host SBOM payload from collect_sbom().
+          * layout (dict): 5-column layout dict from compute_layout().
+          * direct_only (bool): Active direct-only filter flag.
+          * query (str): Active substring filter.
+          * sub_idx (int): Selected row index across entries (0 = '..' back row).
+          * status_msg (tuple[bool, str] | None): Optional (ok, msg) status banner.
+          * indent (str): Left margin spaces.
+      - External Sources: Active theme color globals.
+
+    Objective:
+      Render the L1 drill-down table for one ecosystem (or all ecosystems flat),
+      always pinning a selectable '..' Back to Overview row at index 0, followed
+      by filtered package rows, an anchored '[e] Export ...' row, optional status
+      banner, and a 2-row context preview strip.
+
+    Output:
+      - Return (tuple[list[str], int, list[tuple]]):
+          (rendered_lines, sel_line_idx, entries) where entries ==
+          [('back', None), ('pkg', p0), ..., ('export_eco', items)].
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (
+          ['  ╭────...────╮', '  │ ▾ apt/ — 120 packages ... │', ..., '  ╰────...──⬡─╯'],
+          6,
+          [('back', None), ('pkg', {'name': 'openssl', ...}), ('export_eco', [...])],
+      )
+    """
+    # Step 1: Filter packages for this ecosystem and render header banner + column headers.
     inner_w = layout['inner_w']
     widths = layout['widths']
     aligns = layout['aligns']
@@ -2520,6 +4166,7 @@ def render_focused_eco_view(
     lines.append(render_grid_row([f'{BOLD}{WHITE}{h}{RESET}' for h in layout['headers']], widths, aligns, DARK_GRAY, indent))
     lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
 
+    # Step 2: Render pinned '..' back row, package rows, anchored export bar, and preview strip.
     entries = [('back', None)] + [('pkg', p) for p in items] + [('export_eco', items)]
     sub_idx = max(0, min(sub_idx, len(entries) - 1))
     selected_obj = None
@@ -2598,6 +4245,41 @@ def render_export_checkpoint_view(
     edit_buf: str = '',
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM payload from collect_sbom().
+          * layout (dict): Layout dict from compute_layout().
+          * export_scope (str): Scope mode ('full', 'direct', or 'view').
+          * export_path (Path): Destination file path to preview.
+          * view_pkgs (list[dict]): Active filtered view packages (used if scope='view').
+          * eco_only (str | None): Optional ecosystem lock when opened from L1.
+          * checkpoint_btn (int): Focused button index (0=Yes, 1=Cancel, 2=Scope).
+          * editing_path (bool): True while user edits destination filename inline.
+          * edit_buf (str): Live filename text buffer when editing_path is True.
+          * indent (str): Left margin spaces.
+      - External Sources: Module constant CSV_FIELDS and active theme color globals.
+
+    Objective:
+      Compute the exact target package list for export_scope and render the L2
+      confirmation checkpoint showing destination file, row count, per-ecosystem
+      breakdown, CSV column list, sample row, and [Yes]/[No]/[Cycle Scope] buttons
+      so no file is written without explicit operator review.
+
+    Output:
+      - Return (tuple[list[str], int, list[dict]]):
+          (rendered_lines, sel_line_idx, targets) where targets is the exact list
+          passed to export_sbom_csv() if the operator confirms.
+      - Side Effects: None (pure rendering function; does not write to disk).
+
+    Example Output:
+      (
+          ['  ╭────...────╮', '  │ Export .sbom CSV Checkpoint │ 842 rows │ ... │', ..., '  ╰────...──⬡─╯'],
+          12,
+          [{'name': 'node', 'version': '22.24.0', ...}, ...],
+      )
+    """
+    # Step 1: Compute exact target package list and ecosystem counts for selected scope.
     inner_w = layout['inner_w']
     all_pkgs = telemetry['packages']
     if eco_only:
@@ -2620,6 +4302,7 @@ def render_export_checkpoint_view(
         eco_counts[p['ecosystem']] = eco_counts.get(p['ecosystem'], 0) + 1
     eco_summary = ' · '.join(f'{ECO_COLORS.get(e, WHITE)}{e}:{n}{RESET}' for e, n in eco_counts.items()) or f'{GRAY}none{RESET}'
 
+    # Step 2: Render checkpoint metadata card, CSV schema preview, and confirmation buttons.
     lines = []
     lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
     title_ctx = f'{eco_only}/ ' if eco_only else ''
@@ -2666,6 +4349,26 @@ def render_export_checkpoint_view(
 ################################################################################
 
 def sev_badge(sev: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * sev (str): Audit severity tier ('CRITICAL', 'HIGH', 'MED', 'PASS',
+            'INFO', or empty/other defaulting to 'INFO').
+      - External Sources: Active theme color globals (RED, YELLOW, GREEN, CYAN, BOLD, RESET).
+
+    Objective:
+      Convert a severity string into a consistent 1-cell square glyph + short
+      uppercase label with semantic color coding for the security audit table.
+
+    Output:
+      - Return (str): ANSI-styled badge string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;203m\\033[1m■ CRIT\\033[0m'  # sev='CRITICAL'
+      '\\033[38;5;203m■ HIGH\\033[0m'          # sev='HIGH'
+      '\\033[38;5;150m■ OK\\033[0m'            # sev='PASS'
+    """
     s = (sev or 'INFO').upper()
     if s == 'CRITICAL': return f'{RED}{BOLD}■ CRIT{RESET}'
     if s == 'HIGH':     return f'{RED}■ HIGH{RESET}'
@@ -2675,7 +4378,31 @@ def sev_badge(sev: str) -> str:
 
 
 def compute_audit_layout(inner_w: int) -> dict:
-    avail = inner_w - 14
+    """
+    Input:
+      - Parameters:
+          * inner_w (int): Exact inner box width inherited from compute_layout().
+      - External Sources: None.
+
+    Objective:
+      Divide inner_w across the 5 security audit columns — fixed widths for SEV
+      (8), SOURCE (10), and ACTION (14), splitting remaining width 56%/44%
+      between FINDING (>= 20) and VERSION / SCOPE — so the audit box outer width
+      matches the L0 SBOM box with zero visual jump on screen switches.
+
+    Output:
+      - Return (dict): 4-key layout dict ('headers', 'aligns', 'widths', 'inner_w').
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'headers': ['FINDING', 'SEV', 'SOURCE', 'VERSION / SCOPE', 'ACTION'],
+          'aligns': ['left', 'left', 'left', 'left', 'left'],
+          'widths': [31, 8, 10, 25, 14],
+          'inner_w': 102,
+      }  # for inner_w=102
+    """
+    avail = inner_w - 14  # 5 cols * 2 padding + 4 internal separators
     w_sev = 8
     w_src = 10
     w_act = 14
@@ -2699,6 +4426,38 @@ def render_security_audit_view(
     status_msg=None,
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * audit (dict): Audit report dict from run_security_audit().
+          * layout (dict): Base layout dict from compute_layout() (provides inner_w).
+          * sub_idx (int): Selected row index in interactive mode (0 = '..' back).
+          * interactive (bool): True includes '..' back row, [e] export bar,
+            2-row detail preview, and pulsing ⬡/⬢; False appends HIGH/MED
+            remediation hints and certifi mitigation notes inline for static CLI.
+          * status_msg (tuple[bool, str] | None): Optional (ok, msg) status row.
+          * indent (str): Left margin spaces.
+      - External Sources: Active theme color globals.
+
+    Objective:
+      Render the L1 Security Audit table in 3 steps: severity summary banner +
+      column headers, selectable finding rows, and interactive export/preview
+      footer (or static remediation summary).
+
+    Output:
+      - Return (tuple[list[str], int, list[tuple]]):
+          (rendered_lines, sel_line_idx, entries) where interactive entries are
+          [('back', None), ('finding', f0), ..., ('export_audit', audit)].
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (
+          ['  ╭────...────╮', '  │ SECURITY AUDIT — fimbulvetr · 1 HIGH · 1 MED ... │', ..., '  ╰────...──⬡─╯'],
+          6,
+          [('back', None), ('finding', {'severity': 'HIGH', ...}), ('export_audit', {...})],
+      )
+    """
+    # Step 1: Build severity summary banner and 5-column audit table header.
     inner_w = layout['inner_w']
     al = compute_audit_layout(inner_w)
     widths = al['widths']
@@ -2727,6 +4486,7 @@ def render_security_audit_view(
     lines.append(render_grid_row([f'{BOLD}{WHITE}{h}{RESET}' for h in al['headers']], widths, aligns, DARK_GRAY, indent))
     lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
 
+    # Step 2: Render selectable '..' back row (interactive) and all finding rows.
     entries = ([('back', None)] if interactive else []) + [('finding', f) for f in findings] + ([('export_audit', audit)] if interactive else [])
     sub_idx = max(0, min(sub_idx, len(entries) - 1)) if entries else 0
     selected_obj = None
@@ -2765,6 +4525,7 @@ def render_security_audit_view(
 
     lines.append(render_junction_line(widths, [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
+    # Step 3: Append export bar + preview strip (interactive) or inline remediations (static).
     if interactive:
         is_exp = (sub_idx == len(entries) - 1)
         if is_exp:
@@ -2815,6 +4576,30 @@ def render_security_audit_view(
 
 
 def render_finding_detail_view(f: dict, layout: dict, indent: str = '  '):
+    """
+    Input:
+      - Parameters:
+          * f (dict): Single 11-key audit finding dict from run_security_audit().
+          * layout (dict): Base layout dict from compute_layout().
+          * indent (str): Left margin spaces.
+      - External Sources: Active theme color globals.
+
+    Objective:
+      Render the L2 Finding Deep-Dive card showing severity badge, title, source,
+      component, installed vs. fixed/goal version, full advisory list, reference
+      URL, word-wrapped Summary and Remediation paragraphs fitted to inner_w - 18,
+      and a highlighted Back action row.
+
+    Output:
+      - Return (tuple[list[str], int]): (rendered_lines, sel_line_idx).
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (
+          ['  ╭────...────╮', '  │ ■ HIGH  curl (3 pkgs)  │  apt-sec │', ..., '  ╰────...──⬡─╯'],
+          13,
+      )
+    """
     inner_w = layout['inner_w']
     lines = []
     lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
@@ -2855,6 +4640,29 @@ def render_finding_detail_view(f: dict, layout: dict, indent: str = '  '):
 
 
 def build_breadcrumb(focus, eco_only=None):
+    """
+    Input:
+      - Parameters:
+          * focus (tuple | None): Active TUI screen state — None (L0 Overview),
+            or ('eco', eco_name), ('pkg', pkg_dict), ('audit', None),
+            ('finding', finding_dict), ('export', eco_or_none).
+          * eco_only (str | None): Parent ecosystem retained when drilling from
+            L1 ecosystem into L1 package or L2 export.
+      - External Sources: Active theme color globals.
+
+    Objective:
+      Construct the ANSI-colored navigation trail shown in the top status bar so
+      the operator always knows their current depth across L0 -> L1 -> L2 views.
+
+    Output:
+      - Return (str): Breadcrumb segments joined by ' ❯ '.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'Overview'                              # focus=None (with ANSI color codes)
+      'Overview ❯ apt/ ❯ openssl'             # focus=('pkg', {'name': 'openssl'}), eco_only='apt'
+      'Overview ❯ Security Audit ❯ curl'      # focus=('finding', {'component': 'curl'})
+    """
     crumbs = [f'{CYAN if focus is None else GRAY}Overview{RESET}']
     if focus is not None:
         ft, fval = focus
@@ -2884,6 +4692,48 @@ def run_interactive(
     initial_audit: dict = None,
     offline: bool = False,
 ):
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM payload from collect_sbom().
+          * direct_only (bool): Initial direct-only filter toggle.
+          * initial_query (str): Starting substring filter from --filter.
+          * scan_dir (Path | None): Project directory reused when user presses 'r'.
+          * initial_audit (dict | None): Pre-computed audit report (when provided,
+            opens L1 Security Audit screen immediately instead of L0 Overview).
+          * offline (bool): True disables live OSV.dev HTTP queries during audits.
+      - External Sources:
+          * Raw keystrokes on sys.stdin TTY (cbreak mode via read_key_pulsed()).
+          * Terminal size via shutil.get_terminal_size() and OS signals SIGINT/SIGTERM.
+          * On-demand rescans (collect_sbom / run_security_audit) and confirmed
+            CSV writes (export_sbom_csv / export_audit_csv).
+
+    Objective:
+      Run the full-screen alternate-buffer TUI event loop managing 6 states via
+      `focus`:
+        1. None                  -> L0 Overview (ecosystem folders + bottom actions)
+        2. ('eco', name | 'all') -> L1 Ecosystem or unified All-Packages table
+        3. ('pkg', pkg_dict)     -> L1 Single Package detail card
+        4. ('audit', None)       -> L1 Security Audit findings table
+        5. ('finding', f_dict)   -> L2 Single Audit Finding deep-dive
+        6. ('export', eco|None)  -> L2 Export confirmation screen before disk write
+      Saves termios settings before entering alternate screen and guarantees
+      restoration via both signal handlers (SIGINT/SIGTERM) and try/finally.
+
+    Output:
+      - Return: None (exits cleanly when user presses 'q', 'Q', or Ctrl+C).
+      - Side Effects:
+          * Enters/exits alternate screen buffer (\\033[?1049h / \\033[?1049l),
+            hides/restores cursor, and switches stdin to cbreak mode.
+          * Writes .sbom / audit .csv files ONLY when explicitly confirmed by user.
+
+    Example Output:
+      None  # returns to caller after restoring original terminal screen & cursor;
+            # on confirmed export writes e.g. '<cwd>/fimbulvetr_2026-12-19.sbom'.
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Initialize TUI navigation, filter, audit cache, and export state
+    # ------------------------------------------------------------------
     focus          = ('audit', None) if initial_audit is not None else None
     parent_eco     = None
     last_audit     = initial_audit
@@ -2901,18 +4751,25 @@ def run_interactive(
     edit_buf       = str(export_path)
     status_msg     = None
 
+    # ------------------------------------------------------------------
+    # Step 2: Save terminal mode & install SIGINT/SIGTERM cleanup handlers
+    # ------------------------------------------------------------------
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
 
     def cleanup_term():
+        """Input: closure fd/old_settings -> Objective: restore terminal mode, cursor, and primary screen -> Output: None."""
         try:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         except Exception:
+            # Terminal may already be detached/closed on SIGHUP or SSH disconnect;
+            # still attempt to emit cursor-restore and alt-screen exit sequences.
             pass
         sys.stdout.write('\033[?25h\033[?1049l')
         sys.stdout.flush()
 
     def sig_handler(signum, frame):
+        """Input: OS signal -> Objective: restore terminal cleanly before exiting -> Output: exits with code 0."""
         cleanup_term()
         sys.exit(0)
 
@@ -2920,6 +4777,7 @@ def run_interactive(
     signal.signal(signal.SIGTERM, sig_handler)
 
     def trigger_audit(force: bool = False):
+        """Input: force flag -> Objective: run or reuse security audit with live spinner and switch to L1 audit view -> Output: updates focus/last_audit."""
         nonlocal last_audit, focus, sub_idx, scroll_offset, status_msg
         if force or last_audit is None:
             last_audit = run_with_spinner(
@@ -2936,12 +4794,16 @@ def run_interactive(
         scroll_offset = 0
         status_msg = None
 
+    # ------------------------------------------------------------------
+    # Step 3: Enter alternate screen and run render -> poll -> dispatch loop
+    # ------------------------------------------------------------------
     try:
         sys.stdout.write('\033[?1049h\033[?25l')
         sys.stdout.flush()
         tty.setcbreak(fd)
 
         while True:
+            # Step 3a: Build top bar breadcrumb and render active screen for current `focus`.
             term_cols, term_rows = shutil.get_terminal_size((108, 36))
             layout = compute_layout(term_cols)
             lines = []
@@ -3035,6 +4897,7 @@ def run_interactive(
                 f'Scanned: {telemetry["collected_at"]} ({telemetry["elapsed_s"]}s){RESET}'
             )
 
+            # Step 3b: Clamp scroll viewport around selected row and flush frame to stdout.
             avail_rows = max(6, term_rows - 1)
             if selected_line_idx < scroll_offset + 2:
                 scroll_offset = max(0, selected_line_idx - 2)
@@ -3050,6 +4913,7 @@ def run_interactive(
             sys.stdout.write(''.join(buf))
             sys.stdout.flush()
 
+            # Step 3c: Wait for next keystroke/resize while pulsing bottom-right ⬡/⬢ cell.
             marker_pos = find_ncrush_marker(visible)
             key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=(term_cols, term_rows))
             if key is None or key == 'RESIZE':
@@ -3057,7 +4921,11 @@ def run_interactive(
             if key == 'CTRL_C':
                 break
 
-            # Inline Search Input Mode
+            # Step 3d: Dispatch keystroke to active modal/screen handler (priority order):
+            #   1. Inline Search Input   2. Export Path Edit   3. L2 Finding Detail
+            #   4. L1 Security Audit     5. L2 Export Confirm  6. L1 Package Detail
+            #   7. L1 Ecosystem / All    8. L0 Overview
+            # Handler 1: Inline Search Input Mode (live filter updates on each char).
             if searching:
                 if key == 'ESC':
                     searching = False
@@ -3082,7 +4950,7 @@ def run_interactive(
                     sub_idx = 0
                 continue
 
-            # Inline Export Filename Edit Mode
+            # Handler 2: Inline Export Filename Edit Mode (appends .sbom if missing).
             if focus is not None and focus[0] == 'export' and editing_path:
                 if key == 'ESC':
                     editing_path = False
@@ -3099,7 +4967,7 @@ def run_interactive(
                     edit_buf += key
                 continue
 
-            # L2 Finding Deep-Dive
+            # Handler 3: L2 Finding Deep-Dive (any confirm/back key returns to L1 Audit).
             if focus is not None and focus[0] == 'finding':
                 if key in ('q', 'Q'):
                     break
@@ -3108,7 +4976,7 @@ def run_interactive(
                     scroll_offset = 0
                 continue
 
-            # L1 Security Audit View
+            # Handler 4: L1 Security Audit View (navigate findings, rescan, or export CSV).
             if focus is not None and focus[0] == 'audit':
                 if key in ('q', 'Q'):
                     break
@@ -3149,7 +5017,7 @@ def run_interactive(
                         status_msg = (True, f'Exported {cnt} findings -> {saved}') if ok else (False, f'Export failed: {cnt}')
                 continue
 
-            # L2 Export Checkpoint
+            # Handler 5: L2 Export Checkpoint (cycle scope, edit path, or write CSV atomically).
             if focus is not None and focus[0] == 'export':
                 if key in ('LEFT', 'UP', 'h', 'k'):
                     checkpoint_btn = (checkpoint_btn - 1) % 3
@@ -3182,7 +5050,7 @@ def run_interactive(
                     export_scope = scopes[(scopes.index(export_scope) + 1) % 3]
                 continue
 
-            # L1 Focused Package View
+            # Handler 6: L1 Focused Package View (export ecosystem/full or step back).
             if focus is not None and focus[0] == 'pkg':
                 if key in ('q', 'Q'):
                     break
@@ -3223,7 +5091,7 @@ def run_interactive(
                         scroll_offset = 0
                 continue
 
-            # L1 Focused Ecosystem View (supports specific ecosystem or 'all')
+            # Handler 7: L1 Focused Ecosystem / All View (filter, toggle scope, drill into pkg).
             if focus is not None and focus[0] == 'eco':
                 if key in ('q', 'Q'):
                     break
@@ -3302,7 +5170,7 @@ def run_interactive(
                         scroll_offset = 0
                 continue
 
-            # L0 Overview
+            # Handler 8: L0 Overview (fold/expand folders, open L1/L2 views, rescan host).
             if key in ('q', 'Q'):
                 break
             elif key == 'ESC' and query:
@@ -3395,6 +5263,31 @@ def run_interactive(
 
 
 def render_static(telemetry: dict, direct_only: bool = False, query: str = ''):
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM payload from collect_sbom().
+          * direct_only (bool): True restricts table rows to direct packages.
+          * query (str): Optional case-insensitive substring filter.
+      - External Sources:
+          * sys.stdout.isatty() and shutil.get_terminal_size((108, 36)).
+
+    Objective:
+      Render the non-interactive L0 SBOM overview box (using 108-col minimum
+      when stdout is piped) and print it with surrounding blank lines to stdout.
+
+    Output:
+      - Return: None.
+      - Side Effects: Prints static ncrush table lines directly to sys.stdout.
+
+    Example Output:
+      # Printed to stdout:
+      #  ╭──────────────────────────────────────────────────────╮
+      #  │ NBOM — fimbulvetr (ubuntu 26.04 · x86_64) · 842 pkgs │
+      #  ├──────────────────┬─────────┬───────────┬───────┬─────┤
+      #  ...
+      #  ╰────────────────────────────────────────────────────⬡─╯
+    """
     term_cols = shutil.get_terminal_size((108, 36)).columns if sys.stdout.isatty() else 108
     layout = compute_layout(max(108, term_cols) if not sys.stdout.isatty() else term_cols)
     lines, _, _ = render_overview_card(
@@ -3409,6 +5302,28 @@ def render_static(telemetry: dict, direct_only: bool = False, query: str = ''):
 
 
 def render_audit_static(audit: dict):
+    """
+    Input:
+      - Parameters:
+          * audit (dict): Security audit payload from run_security_audit().
+      - External Sources:
+          * sys.stdout.isatty() and shutil.get_terminal_size((108, 36)).
+
+    Objective:
+      Render the non-interactive security audit box (including inline HIGH/MED
+      remediation commands and certifi mitigation notes) and print it to stdout.
+
+    Output:
+      - Return: None.
+      - Side Effects: Prints static ncrush audit table directly to sys.stdout.
+
+    Example Output:
+      # Printed to stdout:
+      #  ╭──────────────────────────────────────────────────────────────╮
+      #  │ SECURITY AUDIT — fimbulvetr · 0 HIGH · 0 MED · 3 INFO        │
+      #  ...
+      #  ╰────────────────────────────────────────────────────────────⬡─╯
+    """
     term_cols = shutil.get_terminal_size((108, 36)).columns if sys.stdout.isatty() else 108
     layout = compute_layout(max(108, term_cols) if not sys.stdout.isatty() else term_cols)
     lines, _, _ = render_security_audit_view(audit, layout, interactive=False, indent=' ')
@@ -3423,6 +5338,25 @@ def render_audit_static(audit: dict):
 ################################################################################
 
 def build_parser() -> argparse.ArgumentParser:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources: Module constant VERSION (for -v/--version string).
+
+    Objective:
+      Define the CLI flag schema for nbom: -s/--static, --scan/--audit,
+      --offline, -e/--export [FILE], --direct, --ecosystem, --filter,
+      --scan-dir, --json, and -v/--version.
+
+    Output:
+      - Return (argparse.ArgumentParser): Configured ArgumentParser instance.
+      - Side Effects: None (pure factory).
+
+    Example Output:
+      ArgumentParser(prog='nbom', ...)
+      # parse_args(['--scan', '--offline', '-s']) ->
+      # Namespace(static=True, scan=True, offline=True, export=None, direct=False, ecosystem='', filter='', scan_dir='', json=False)
+    """
     p = argparse.ArgumentParser(
         prog='nbom',
         description='Host Software Bill of Materials explorer, security auditor & CSV .sbom exporter (ncrush UIUX).',
@@ -3445,12 +5379,46 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main():
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Command-line arguments: sys.argv[1:] parsed by build_parser().
+          * Terminal capabilities: sys.stdout.isatty() and OSC 11 / env theme.
+          * Host SBOM collectors via collect_sbom() and optional audit via
+            run_security_audit() (OSV.dev HTTP only when --scan without --offline).
+
+    Objective:
+      Execute the complete CLI pipeline in 4 steps:
+        1. Parse flags; apply adaptive light/dark theme unless --json is set
+           (so JSON stdout is never polluted by TTY probe sequences).
+        2. Collect host SBOM inventory (with live Braille progress bar on TTYs)
+           and apply --direct / --filter predicates.
+        3. If --scan is set, run security audit and dispatch to --json, -e CSV
+           export, static table, or interactive TUI.
+        4. Otherwise dispatch SBOM inventory to --json, -e .sbom CSV export,
+           static table, or interactive TUI.
+
+    Output:
+      - Return (int): Process exit code — 0 on success, 1 on CSV export failure
+        (argparse exits 2 on invalid CLI usage; -v/--version exits 0).
+      - Side Effects: Writes JSON, static tables, or TUI frames to stdout;
+        writes error messages to stderr; writes CSV files ONLY when -e/--export
+        or interactive export confirmation is used.
+
+    Example Output:
+      0  # normal exit (e.g. `nbom --version` prints 'nbom v1.2.0' and exits 0;
+         # `nbom --ecosystem runtime --json` prints JSON payload and exits 0)
+      1  # export failure (prints 'ERROR: Failed to export ...' to stderr)
+    """
+    # Step 1: Parse CLI flags and initialize light/dark theme (never probe TTY in --json mode).
     args = build_parser().parse_args()
     if not args.json:
         apply_ncrush_theme()
     eco_filter = {e.strip().lower() for e in args.ecosystem.split(',') if e.strip()} if args.ecosystem else None
     scan_dir = Path(args.scan_dir).expanduser().resolve() if args.scan_dir else None
 
+    # Step 2: Collect host SBOM across requested ecosystems and apply CLI filters.
     show_scan = sys.stdout.isatty() and not args.json
     telemetry = run_with_spinner(
         'Scanning host inventory',
@@ -3464,6 +5432,7 @@ def main():
 
     filtered = filter_packages(telemetry['packages'], direct_only=args.direct, query=args.filter)
 
+    # Step 3: Security Audit mode (--scan / --audit) -> JSON / CSV / static / TUI.
     if args.scan:
         audit = run_with_spinner(
             'Running security audit',
@@ -3492,6 +5461,7 @@ def main():
         run_interactive(telemetry, direct_only=args.direct, initial_query=args.filter, scan_dir=scan_dir, initial_audit=audit, offline=args.offline)
         return 0
 
+    # Step 4: Standard SBOM Inventory mode -> JSON / CSV / static / TUI.
     if args.json:
         payload = {**telemetry, 'packages': filtered, 'count': len(filtered)}
         print(json.dumps(payload, indent=2))

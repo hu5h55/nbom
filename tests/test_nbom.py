@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Unit tests for nbom (ncrush UIUX, collectors, PURLs, CSV .sbom export, alignment, adaptive theme)."""
+# SPDX-License-Identifier: MIT
+"""Unit and integration test suite for nbom.
+
+Verifies PURL generation, ecosystem classification, RFC 4180 CSV export and
+lockfile parsing, ncrush box-drawing alignment across terminal widths,
+light/dark adaptive theme & pulse boundaries, Braille spinner teardown, live
+CLI export, and audit hardening invariants (collector_errors visibility
+and dynamic Nextcloud container discovery).
+"""
 
 import csv
 import io
@@ -11,6 +19,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -18,6 +27,7 @@ import nbom  # noqa: E402
 
 
 def _sample_telemetry():
+    """Return a deterministic multi-ecosystem host telemetry fixture for unit tests."""
     os_info = {'id': 'ubuntu', 'pretty': 'Ubuntu 26.04 LTS', 'version': '26.04', 'kernel': '7.0.0-48-generic', 'arch': 'x86_64', 'host': 'fimbulvetr'}
     ts = '2026-12-18T12:25:00Z'
     pkgs = [
@@ -29,11 +39,14 @@ def _sample_telemetry():
         nbom.make_pkg('openssl', '3.5.5-0ubuntu1', 'apt', 'direct', 'amd64', 'openssl', '/var/lib/dpkg/status', 'dpkg-query', 'fimbulvetr', ts, 'ubuntu'),
         nbom.make_pkg('libssl3t64', '3.5.5-0ubuntu1', 'apt', 'dep', 'amd64', 'openssl', '/var/lib/dpkg/status', 'dpkg-query', 'fimbulvetr', ts, 'ubuntu'),
     ]
-    return {'os': os_info, 'collected_at': ts, 'elapsed_s': 0.42, 'scan_dir': '', 'packages': pkgs}
+    return {'os': os_info, 'collected_at': ts, 'elapsed_s': 0.42, 'scan_dir': '', 'packages': pkgs, 'collector_errors': {}}
 
 
 class TestPurlAndClassify(unittest.TestCase):
+    """Verify PURL formatting (OSV/CycloneDX/SPDX compliance) and category heuristics."""
+
     def test_purl_formats(self):
+        """Ensure apt, scoped npm, normalized pypi, docker, and generic PURLs match spec."""
         self.assertEqual(nbom.make_purl('apt', 'openssl', '3.5.5', 'amd64', 'ubuntu'), 'pkg:deb/ubuntu/openssl@3.5.5?arch=amd64')
         self.assertEqual(nbom.make_purl('apt', 'openssl', '3.5.5', 'amd64', 'ubuntu', '26.04'), 'pkg:deb/ubuntu/openssl@3.5.5?arch=amd64&distro=ubuntu-26.04')
         self.assertEqual(nbom.make_purl('npm', '@scope/pkg', '1.2.3'), 'pkg:npm/%40scope/pkg@1.2.3')
@@ -42,6 +55,7 @@ class TestPurlAndClassify(unittest.TestCase):
         self.assertEqual(nbom.make_purl('runtime', 'node', '22.24.0'), 'pkg:generic/node@22.24.0')
 
     def test_category_classification(self):
+        """Ensure package names and sections map to deterministic functional categories."""
         self.assertEqual(nbom.classify_category('openssl', 'utils', 'apt'), 'crypto')
         self.assertEqual(nbom.classify_category('nodejs', 'javascript', 'apt'), 'runtime')
         self.assertEqual(nbom.classify_category('tailscale', 'net', 'apt'), 'network')
@@ -49,7 +63,10 @@ class TestPurlAndClassify(unittest.TestCase):
 
 
 class TestExportAndLockfiles(unittest.TestCase):
+    """Verify atomic RFC 4180 CSV export schema and project lockfile parsing."""
+
     def test_csv_sbom_export_roundtrip_and_extensions(self):
+        """Verify CSV header order, row integrity, default .sbom suffix, and explicit .csv preservation."""
         tel = _sample_telemetry()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'fimbulvetr_audit'
@@ -71,6 +88,7 @@ class TestExportAndLockfiles(unittest.TestCase):
             self.assertEqual(saved2.name, 'export.csv')
 
     def test_project_lockfiles_collector(self):
+        """Verify direct vs. transitive extraction from package-lock.json, requirements.txt, and go.mod."""
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / 'package-lock.json').write_text(json.dumps({
@@ -93,7 +111,10 @@ class TestExportAndLockfiles(unittest.TestCase):
 
 
 class TestNcrushAlignmentAndTheme(unittest.TestCase):
+    """Verify box-drawing width invariants, security audit rendering, and adaptive themes."""
+
     def _assert_aligned_and_signed(self, lines, expected_outer):
+        """Assert every rendered line matches expected_outer width and bears the ⬡/⬢ marker."""
         for ln in lines:
             self.assertEqual(nbom.vis_len(ln), expected_outer, f'Misaligned line ({nbom.vis_len(ln)} != {expected_outer}): {ln!r}')
         plain_bot = nbom.ANSI_RE.sub('', lines[-1])
@@ -102,6 +123,7 @@ class TestNcrushAlignmentAndTheme(unittest.TestCase):
         self.assertEqual(pos, (len(lines), expected_outer - 2))
 
     def test_all_views_aligned_across_widths(self):
+        """Render L0, L1, L2, and audit views across 84/108/136 columns and assert zero misalignment."""
         tel = _sample_telemetry()
         for cols in (84, 108, 136):
             layout = nbom.compute_layout(cols)
@@ -163,6 +185,7 @@ class TestNcrushAlignmentAndTheme(unittest.TestCase):
             self._assert_aligned_and_signed(ov_with_aud, expected_outer)
 
     def test_apt_upgradable_parser_and_audit_csv_export(self):
+        """Verify apt list --upgradable security pocket detection and audit CSV round-trip."""
         raw = (
             'Listing...\n'
             'curl/resolute-updates,resolute-security 8.18.0-1ubuntu2.9 amd64 [upgradable from: 8.18.0-1ubuntu2.8]\n'
@@ -186,6 +209,7 @@ class TestNcrushAlignmentAndTheme(unittest.TestCase):
             self.assertEqual(tuple(rows[0].keys()), nbom.AUDIT_CSV_FIELDS)
 
     def test_adaptive_light_dark_theme_and_border_pulse(self):
+        """Verify OSC 11 parsing, NCRUSH_THEME override, Apple_Terminal 256-color fallback, and pulse bounds."""
         import os as _os
         self.assertGreater(nbom._parse_osc11_lum('\x1b]11;rgb:ffff/ffff/ffff\x07'), 0.9)
         self.assertLess(nbom._parse_osc11_lum('\x1b]11;rgb:1010/1010/1010\x1b\\'), 0.1)
@@ -217,8 +241,60 @@ class TestNcrushAlignmentAndTheme(unittest.TestCase):
             nbom.apply_ncrush_theme('dark')
 
 
+class TestAuditHardening(unittest.TestCase):
+    """Verify v1.2.0 audit hardening invariants (collector_errors & dynamic Nextcloud discovery)."""
+
+    def test_collector_errors_recorded_and_surfaced_in_audit(self):
+        """Ensure failed ecosystem collectors are recorded in telemetry and surfaced in audit findings."""
+        with mock.patch.object(nbom, 'collect_docker', side_effect=RuntimeError('docker daemon unavailable')):
+            telemetry = nbom.collect_sbom(ecosystems_filter={'runtime', 'docker'})
+        self.assertIn('docker', telemetry['collector_errors'])
+        self.assertIn('docker daemon unavailable', telemetry['collector_errors']['docker'])
+
+        audit = nbom.run_security_audit(telemetry, offline=True)
+        err_findings = [f for f in audit['findings'] if f['source'] == 'sbom-collector']
+        self.assertEqual(len(err_findings), 1)
+        self.assertEqual(err_findings[0]['severity'], 'INFO')
+        self.assertEqual(err_findings[0]['advisories'], ['COLLECTOR-ERROR'])
+        self.assertIn('docker', err_findings[0]['component'])
+
+    def test_dynamic_nextcloud_container_discovery(self):
+        """Ensure Nextcloud richdocumentscode check targets running app containers dynamically and skips cron/invalid names."""
+        ts = '2026-12-19T00:00:00Z'
+        pkgs = [
+            nbom.make_pkg('nextcloud', '31.0.0', 'docker', 'direct', 'linux/amd64', 'nextcloud:31', 'container://my-nextcloud-app', 'docker-container', 'fv', ts, 'ubuntu', 'container', 'container:my-nextcloud-app (running)'),
+            nbom.make_pkg('nextcloud', '31.0.0', 'docker', 'direct', 'linux/amd64', 'nextcloud:31', 'container://nextcloud-cron', 'docker-container', 'fv', ts, 'ubuntu', 'container', 'container:nextcloud-cron (running)'),
+            nbom.make_pkg('nextcloud', '30.0.0', 'docker', 'direct', 'linux/amd64', 'nextcloud:30', 'container://nextcloud-old', 'docker-container', 'fv', ts, 'ubuntu', 'container', 'container:nextcloud-old (exited)'),
+            nbom.make_pkg('nextcloud', '31.0.0', 'docker', 'direct', 'linux/amd64', 'nextcloud:31', 'container://nextcloud;evil', 'docker-container', 'fv', ts, 'ubuntu', 'container', 'container:nextcloud;evil (running)'),
+        ]
+        probed_cmds = []
+
+        def fake_run_cmd(cmd, timeout=8.0):
+            """Capture docker exec invocations and simulate Collabora richdocumentscode enabled."""
+            probed_cmds.append(cmd)
+            if cmd[:2] == ['docker', 'exec']:
+                return 0, 'Enabled:\n  - richdocumentscode: 26.4.100\n', ''
+            return 1, '', ''
+
+        with mock.patch.object(nbom.shutil, 'which', return_value='/usr/bin/docker'), \
+             mock.patch.object(nbom, 'run_cmd', side_effect=fake_run_cmd):
+            findings = nbom._check_local_hygiene({'packages': pkgs})
+
+        docker_execs = [c for c in probed_cmds if c[:2] == ['docker', 'exec']]
+        self.assertEqual(len(docker_execs), 1)
+        self.assertEqual(docker_execs[0][4], 'my-nextcloud-app')
+        nc_findings = [f for f in findings if 'CVE-2026-110447' in (f.get('advisories') or [])]
+        self.assertEqual(len(nc_findings), 1)
+        self.assertEqual(nc_findings[0]['severity'], 'CRITICAL')
+        self.assertEqual(nc_findings[0]['component'], 'my-nextcloud-app/richdocumentscode')
+        self.assertIn('my-nextcloud-app', nc_findings[0]['remediation'])
+
+
 class TestCLI(unittest.TestCase):
+    """Verify CLI flag execution, live SBOM export, and Braille progress spinner behavior."""
+
     def test_version_and_live_export(self):
+        """Verify --version output and live --ecosystem runtime,npm -e CSV generation."""
         v = subprocess.run([sys.executable, str(REPO_ROOT / 'nbom.py'), '--version'], capture_output=True, text=True, check=True)
         self.assertEqual(v.stdout.strip(), f'nbom v{nbom.VERSION}')
 
@@ -237,6 +313,7 @@ class TestCLI(unittest.TestCase):
             self.assertIn('linux-kernel', names)
 
     def test_braille_spinner_helper(self):
+        """Verify Braille glyph widths, exception propagation, TTY progress rendering, and cursor restore."""
         self.assertEqual(nbom.SPINNER_FRAMES, ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'))
         for ch in nbom.SPINNER_FRAMES:
             self.assertEqual(nbom.char_width(ch), 1)
@@ -246,10 +323,14 @@ class TestCLI(unittest.TestCase):
 
         # Fake TTY stdout to assert Braille animation + percentage bar + active phase + clean line teardown
         class _FakeTTY(io.StringIO):
+            """Minimal StringIO stub reporting isatty() == True for spinner rendering tests."""
+
             def isatty(self):
+                """Report TTY mode so run_with_spinner emits live ANSI frames."""
                 return True
 
         def _work(on_progress=None):
+            """Simulate a 4-step workload emitting two progress callbacks."""
             if on_progress:
                 on_progress(done=1, total=4, detail='apt, pip')
             time.sleep(0.10)
