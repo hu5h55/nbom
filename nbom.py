@@ -4,7 +4,7 @@
 
 Produces a structured, standards-aligned software inventory (RFC 4180 CSV with
 Package URLs / PURLs) and an optional vulnerability & supply-chain audit using
-only the Python 3 standard library. Styled with the ncrush v1.2.0 terminal UI/UX.
+only the Python 3 standard library. Styled with the ncrush v1.4.0 terminal UI/UX.
 
 Security & Trust Boundaries:
   - Privileges: Designed for unprivileged execution; never escalates privileges
@@ -31,7 +31,7 @@ Exit Codes:
   - 1: Export I/O failure or unrecoverable runtime error.
 """
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 import argparse
 import csv
@@ -703,8 +703,9 @@ def find_ncrush_marker(visible_lines: list):
 
     Objective:
       Scan visible_lines from bottom to top, strip ANSI codes, and locate the
-      rightmost '⬡' or '⬢' glyph so read_key_pulsed() can repaint that exact
-      single terminal cell via CSI row;colH without redrawing the full frame.
+      trailing ncrush box border signature ('─⬡─╯', '─⬢─╯', '-⬡-+', or '-⬢-+')
+      so read_key_pulsed() repaints only that exact single border cell via CSI
+      row;colH without redrawing the frame or colliding with body/footer glyphs.
 
     Output:
       - Return (tuple[int, int] | None): 1-based (row, col) terminal cursor
@@ -716,12 +717,95 @@ def find_ncrush_marker(visible_lines: list):
       None       # when bottom border is not visible in viewport
     """
     for r_idx in range(len(visible_lines) - 1, -1, -1):
-        plain = ANSI_RE.sub('', visible_lines[r_idx])
-        for ch in ('⬡', '⬢'):
-            pos = plain.rfind(ch)
-            if pos != -1:
+        plain = ANSI_RE.sub('', visible_lines[r_idx]).rstrip()
+        for suffix in ('─⬡─╯', '─⬢─╯', '-⬡-+', '-⬢-+'):
+            if plain.endswith(suffix):
+                pos = len(plain) - 3
                 return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
     return None
+
+
+def recenter_scroll(sel_line: int, total_lines: int, avail_h: int, cycle_step: int = 0) -> int:
+    """
+    Input:
+      - Parameters:
+          * sel_line (int): 0-based line index of the highlighted row inside
+            the rendered screen buffer.
+          * total_lines (int): Total rendered line count.
+          * avail_h (int): Visible terminal viewport height in rows.
+          * cycle_step (int): Consecutive Ctrl+L tap counter (0=center,
+            1=top, 2=bottom, modulo 3).
+      - External Sources: None.
+
+    Objective:
+      Compute the Emacs-style Ctrl+L recenter-top-bottom scroll offset for
+      sel_line, cycling center -> top -> bottom on repeated Ctrl+L presses
+      and clamping strictly within [0, max(0, total_lines - avail_h)].
+
+    Output:
+      - Return (int): Clamped 0-based scroll_offset row index.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      12
+    """
+    max_top = max(0, total_lines - avail_h)
+    mode = cycle_step % 3
+    if mode == 0:
+        target = sel_line - (avail_h // 2)
+    elif mode == 1:
+        target = sel_line - 2
+    else:
+        target = sel_line - avail_h + 4
+    return max(0, min(max_top, target))
+
+
+def render_keymap_help_view(layout: dict, indent: str = '  '):
+    """
+    Input:
+      - Parameters:
+          * layout (dict): Table geometry from compute_layout().
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Module theme globals CYAN, YELLOW, WHITE, GRAY, DARK_GRAY, BOLD,
+            RESET.
+
+    Objective:
+      Render the ncrush v1.4.0 boxed Keybindings Reference overlay ('?')
+      summarizing Unix/Emacs/less/Vim navigation controls and nbom L0/L1/L2
+      SBOM & security audit hotkeys.
+
+    Output:
+      - Return (tuple[list[str], int]): (boxed_lines, sel_line_idx).
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ KEYBOARD SHORTCUTS ... │', ..., '  ╰──...⬡─╯'], 0)
+    """
+    inner_w = layout['inner_w']
+    rows = [
+        ('↑ / ↓ · k / j · Ctrl+P / Ctrl+N', 'Move selection cursor one row'),
+        ('v / Ctrl+V / Ctrl+F / PgDn',      'Page down (full visible viewport)'),
+        ('V / Alt+V / Ctrl+B / PgUp',       'Page up (full visible viewport)'),
+        ('d / Ctrl+D · u / Ctrl+U',         'Half-page down / half-page up'),
+        ('g / Home / < · G / End / >',      'Jump to top / jump to bottom'),
+        ('Ctrl+L',                          'Recenter (center → top → bottom) + clean redraw'),
+        ('Enter · Space / ← / →',           'Drill down (L0→L1→L2) · Fold/expand ecosystem'),
+        ('b / Esc / Backspace / ←',         'Step back one level / clear active filter'),
+        ('/ · a · m · s · e · r',           'Filter · All · Direct · Security · Export · Rescan'),
+        ('? · q / Ctrl+C',                  'Toggle this help overlay · Quit cleanly'),
+    ]
+    lines = [
+        render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent),
+        render_full_span_row(f'{CYAN}{BOLD}KEYBOARD SHORTCUTS{RESET}  {GRAY}— ncrush v1.4.0 Unix / Emacs / less / Vim Keymap{RESET}', inner_w, DARK_GRAY, indent),
+        render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent),
+    ]
+    for keys_s, desc_s in rows:
+        lines.append(render_full_span_row(f'  {YELLOW}{keys_s:<33}{RESET}  {WHITE}{desc_s}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'{GRAY}Press ?, Esc, Enter, Space, or q to close help.{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, 0
 
 
 def _parse_key_from_fd(fd: int):
@@ -733,41 +817,55 @@ def _parse_key_from_fd(fd: int):
           * Raw keystroke byte stream read via os.read(fd, 1) and select.select().
 
     Objective:
-      Decode one keypress from fd, distinguishing bare ESC (no follow-up byte
-      within 40 ms) from CSI/SS3 escape sequences (arrows UP/DOWN/LEFT/RIGHT and
-      PGUP/PGDN), and normalize Enter, Space, Backspace, and Ctrl+C.
+      Decode one keypress, Unix/Emacs control key, Meta/Alt combo, or CSI/SS3
+      escape sequence (arrows, Home/End, PgUp/PgDn, Alt+V, bare ESC, Enter,
+      Space, Backspace, Ctrl+B/C/D/F/L/N/P/U/V, or single UTF-8 character).
 
     Output:
-      - Return (str): Normalized key token ('UP', 'DOWN', 'LEFT', 'RIGHT', 'PGUP',
-        'PGDN', 'ESC', 'ENTER', 'SPACE', 'BACKSPACE', 'CTRL_C') or the decoded
-        single UTF-8 character (e.g. 's', 'q', '/').
+      - Return (str): Normalized key token ('UP', 'DOWN', 'LEFT', 'RIGHT',
+        'HOME', 'END', 'PGUP', 'PGDN', 'ALT_V', 'ESC', 'ENTER', 'SPACE',
+        'BACKSPACE', 'CTRL_B', 'CTRL_C', 'CTRL_D', 'CTRL_F', 'CTRL_L',
+        'CTRL_N', 'CTRL_P', 'CTRL_U', 'CTRL_V') or single UTF-8 character.
       - Side Effects: Consumes 1 to 4 bytes from fd.
 
     Example Output:
+      'CTRL_L'  # for byte b'\\x0c'
       'UP'      # for bytes b'\\x1b[A'
-      'ENTER'   # for bytes b'\\r' or b'\\n'
-      'ESC'     # for lone byte b'\\x1b' followed by 40 ms idle
       's'       # for literal byte b's'
     """
     ch = os.read(fd, 1).decode('utf-8', errors='ignore')
     if ch == '\x1b':
         if select.select([fd], [], [], 0.04)[0]:
             ch2 = os.read(fd, 1).decode('utf-8', errors='ignore')
+            if ch2 in ('v', 'V'):
+                return 'ALT_V'
             if ch2 in ('[', 'O') and select.select([fd], [], [], 0.04)[0]:
                 ch3 = os.read(fd, 1).decode('utf-8', errors='ignore')
                 if ch3 == 'A': return 'UP'
                 if ch3 == 'B': return 'DOWN'
                 if ch3 == 'C': return 'RIGHT'
                 if ch3 == 'D': return 'LEFT'
-                if ch3 in ('5', '6'):
+                if ch3 == 'H': return 'HOME'
+                if ch3 == 'F': return 'END'
+                if ch3 in ('1', '4', '5', '6', '7', '8'):
                     if select.select([fd], [], [], 0.02)[0]:
                         os.read(fd, 1)
+                    if ch3 in ('1', '7'): return 'HOME'
+                    if ch3 in ('4', '8'): return 'END'
                     return 'PGUP' if ch3 == '5' else 'PGDN'
         return 'ESC'
     if ch in ('\r', '\n'): return 'ENTER'
     if ch == ' ': return 'SPACE'
     if ch in ('\x7f', '\x08'): return 'BACKSPACE'
+    if ch == '\x02': return 'CTRL_B'
     if ch == '\x03': return 'CTRL_C'
+    if ch == '\x04': return 'CTRL_D'
+    if ch == '\x06': return 'CTRL_F'
+    if ch == '\x0c': return 'CTRL_L'
+    if ch == '\x0e': return 'CTRL_N'
+    if ch == '\x10': return 'CTRL_P'
+    if ch == '\x15': return 'CTRL_U'
+    if ch == '\x16': return 'CTRL_V'
     return ch
 
 
@@ -4750,6 +4848,10 @@ def run_interactive(
     editing_path   = False
     edit_buf       = str(export_path)
     status_msg     = None
+    show_help      = False
+    recenter_pending = False
+    recenter_cycle = 0
+    force_clear    = False
 
     # ------------------------------------------------------------------
     # Step 2: Save terminal mode & install SIGINT/SIGTERM cleanup handlers
@@ -4810,14 +4912,16 @@ def run_interactive(
             selected_line_idx = 0
 
             crumb = build_breadcrumb(focus, eco_only=parent_eco)
-            if focus is None:
-                nav_help = '↑/↓: Select · Enter: Open · Space: Fold · /: Filter · a: All · s: Security · e: Export · q: Quit'
+            if show_help:
+                nav_help = 'Press ? / Esc / Enter to close help'
+            elif focus is None:
+                nav_help = '↑/↓ · v/V: Pg · Space: Fold · /: Filter · a: All · s: Security · e: Export · ?: Help · q: Quit'
             elif focus[0] == 'audit':
-                nav_help = '↑/↓: Select · Enter: Details · e: Export CSV · r: Rescan · b/Esc: Back · q: Quit'
+                nav_help = '↑/↓ · v/V: Pg · Enter: Details · e: Export CSV · r: Rescan · b/Esc: Back · ?: Help · q: Quit'
             elif focus[0] == 'finding':
-                nav_help = 'Enter / b / Esc / ←: Back to Security Audit · q: Quit'
+                nav_help = 'Enter / b / Esc / ←: Back to Security Audit · ?: Help · q: Quit'
             else:
-                nav_help = '↑/↓: Select · Enter: Open · /: Filter · a: All · s: Security · b/Esc: Back · q: Quit'
+                nav_help = '↑/↓ · v/V: Pg · Enter: Open · /: Filter · a: All · s: Security · b/Esc: Back · ?: Help · q: Quit'
             lines.append(
                 f'  {BOLD}{CYAN}nbom{RESET} {GRAY}v{VERSION}{RESET}  '
                 f'{DARK_GRAY}│{RESET}  {crumb}  '
@@ -4832,7 +4936,11 @@ def run_interactive(
             pkg_actions = []
             export_targets = []
 
-            if focus is None:
+            if show_help:
+                h_lines, h_sel = render_keymap_help_view(layout, indent='  ')
+                selected_line_idx = len(lines) + h_sel
+                lines.extend(h_lines)
+            elif focus is None:
                 tmp_entries = build_overview_entries(telemetry, direct_only, query, collapsed, interactive=True)
                 cursor_idx = max(0, min(cursor_idx, len(tmp_entries) - 1)) if tmp_entries else 0
                 c_lines, c_sel, ov_entries = render_overview_card(
@@ -4899,14 +5007,21 @@ def run_interactive(
 
             # Step 3b: Clamp scroll viewport around selected row and flush frame to stdout.
             avail_rows = max(6, term_rows - 1)
-            if selected_line_idx < scroll_offset + 2:
-                scroll_offset = max(0, selected_line_idx - 2)
-            elif selected_line_idx >= scroll_offset + avail_rows - 4:
-                scroll_offset = max(0, selected_line_idx - avail_rows + 5)
-            scroll_offset = max(0, min(scroll_offset, max(0, len(lines) - avail_rows)))
+            page_step = max(5, avail_rows - 8)
+            half_step = max(3, page_step // 2)
+            if recenter_pending:
+                scroll_offset = recenter_scroll(selected_line_idx, len(lines), avail_rows, recenter_cycle - 1)
+                recenter_pending = False
+            else:
+                if selected_line_idx < scroll_offset + 2:
+                    scroll_offset = max(0, selected_line_idx - 2)
+                elif selected_line_idx >= scroll_offset + avail_rows - 4:
+                    scroll_offset = max(0, selected_line_idx - avail_rows + 5)
+                scroll_offset = max(0, min(scroll_offset, max(0, len(lines) - avail_rows)))
 
             visible = lines[scroll_offset:scroll_offset + avail_rows]
-            buf = ['\033[H']
+            buf = ['\033[2J\033[H' if force_clear else '\033[H']
+            force_clear = False
             for ln in visible:
                 buf.append(f'{ln}\033[K\r\n')
             buf.append('\033[J')
@@ -4920,6 +5035,17 @@ def run_interactive(
                 continue
             if key == 'CTRL_C':
                 break
+            if key == 'CTRL_L':
+                recenter_cycle = (recenter_cycle + 1) if recenter_cycle else 1
+                recenter_pending = True
+                force_clear = True
+                continue
+            recenter_cycle = 0
+
+            if show_help:
+                if key in ('?', 'ESC', 'ENTER', 'SPACE', 'q', 'Q', 'b', 'B', 'BACKSPACE'):
+                    show_help = False
+                continue
 
             # Step 3d: Dispatch keystroke to active modal/screen handler (priority order):
             #   1. Inline Search Input   2. Export Path Edit   3. L2 Finding Detail
@@ -4967,6 +5093,10 @@ def run_interactive(
                     edit_buf += key
                 continue
 
+            if key == '?' and not (focus is not None and focus[0] == 'export'):
+                show_help = True
+                continue
+
             # Handler 3: L2 Finding Deep-Dive (any confirm/back key returns to L1 Audit).
             if focus is not None and focus[0] == 'finding':
                 if key in ('q', 'Q'):
@@ -4991,16 +5121,24 @@ def run_interactive(
                     out_p = default_audit_path(telemetry['os'])
                     ok, saved, cnt = export_audit_csv(last_audit, out_p)
                     status_msg = (True, f'Exported {cnt} findings -> {saved}') if ok else (False, f'Export failed: {cnt}')
-                elif key in ('UP', 'k'):
+                elif key in ('UP', 'k', 'CTRL_P'):
                     sub_idx = max(0, sub_idx - 1)
                     status_msg = None
-                elif key in ('DOWN', 'j'):
+                elif key in ('DOWN', 'j', 'CTRL_N'):
                     sub_idx = min(max(0, len(audit_entries) - 1), sub_idx + 1)
                     status_msg = None
-                elif key == 'PGUP':
-                    sub_idx = max(0, sub_idx - 10)
-                elif key == 'PGDN':
-                    sub_idx = min(max(0, len(audit_entries) - 1), sub_idx + 10)
+                elif key in ('PGUP', 'V', 'ALT_V', 'CTRL_B'):
+                    sub_idx = max(0, sub_idx - page_step)
+                elif key in ('PGDN', 'v', 'CTRL_V', 'CTRL_F'):
+                    sub_idx = min(max(0, len(audit_entries) - 1), sub_idx + page_step)
+                elif key in ('u', 'CTRL_U'):
+                    sub_idx = max(0, sub_idx - half_step)
+                elif key in ('d', 'CTRL_D'):
+                    sub_idx = min(max(0, len(audit_entries) - 1), sub_idx + half_step)
+                elif key in ('HOME', 'g', '<'):
+                    sub_idx = 0
+                elif key in ('END', 'G', '>'):
+                    sub_idx = max(0, len(audit_entries) - 1)
                 elif key in ('ENTER', 'SPACE') and audit_entries:
                     etype, eobj = audit_entries[sub_idx]
                     if etype == 'back':
@@ -5066,10 +5204,14 @@ def run_interactive(
                     scroll_offset = 0
                 elif key in ('s', 'S'):
                     trigger_audit(force=False)
-                elif key in ('UP', 'k'):
+                elif key in ('UP', 'k', 'CTRL_P'):
                     sub_idx = max(0, sub_idx - 1)
-                elif key in ('DOWN', 'j'):
+                elif key in ('DOWN', 'j', 'CTRL_N'):
                     sub_idx = min(len(pkg_actions) - 1, sub_idx + 1)
+                elif key in ('HOME', 'g', '<'):
+                    sub_idx = 0
+                elif key in ('END', 'G', '>'):
+                    sub_idx = max(0, len(pkg_actions) - 1)
                 elif key in ('ENTER', 'SPACE') and pkg_actions:
                     ak = pkg_actions[sub_idx][0]
                     if ak == 'back':
@@ -5136,14 +5278,22 @@ def run_interactive(
                         focus = ('export', eco_name)
                     checkpoint_btn = 0
                     scroll_offset = 0
-                elif key in ('UP', 'k'):
+                elif key in ('UP', 'k', 'CTRL_P'):
                     sub_idx = max(0, sub_idx - 1)
-                elif key in ('DOWN', 'j'):
+                elif key in ('DOWN', 'j', 'CTRL_N'):
                     sub_idx = min(max(0, len(eco_entries) - 1), sub_idx + 1)
-                elif key == 'PGUP':
-                    sub_idx = max(0, sub_idx - 10)
-                elif key == 'PGDN':
-                    sub_idx = min(max(0, len(eco_entries) - 1), sub_idx + 10)
+                elif key in ('PGUP', 'V', 'ALT_V', 'CTRL_B'):
+                    sub_idx = max(0, sub_idx - page_step)
+                elif key in ('PGDN', 'v', 'CTRL_V', 'CTRL_F'):
+                    sub_idx = min(max(0, len(eco_entries) - 1), sub_idx + page_step)
+                elif key in ('u', 'CTRL_U'):
+                    sub_idx = max(0, sub_idx - half_step)
+                elif key in ('d', 'CTRL_D'):
+                    sub_idx = min(max(0, len(eco_entries) - 1), sub_idx + half_step)
+                elif key in ('HOME', 'g', '<'):
+                    sub_idx = 0
+                elif key in ('END', 'G', '>'):
+                    sub_idx = max(0, len(eco_entries) - 1)
                 elif key in ('ENTER', 'SPACE') and eco_entries:
                     etype, eobj = eco_entries[sub_idx]
                     if etype == 'back':
@@ -5208,16 +5358,24 @@ def run_interactive(
                     progress=True,
                 )
                 status_msg = (True, f'Rescanned {len(telemetry["packages"])} packages in {telemetry["elapsed_s"]}s')
-            elif key in ('UP', 'k'):
+            elif key in ('UP', 'k', 'CTRL_P'):
                 cursor_idx = max(0, cursor_idx - 1)
                 status_msg = None
-            elif key in ('DOWN', 'j'):
+            elif key in ('DOWN', 'j', 'CTRL_N'):
                 cursor_idx = min(max(0, len(ov_entries) - 1), cursor_idx + 1)
                 status_msg = None
-            elif key == 'PGUP':
-                cursor_idx = max(0, cursor_idx - 10)
-            elif key == 'PGDN':
-                cursor_idx = min(max(0, len(ov_entries) - 1), cursor_idx + 10)
+            elif key in ('PGUP', 'V', 'ALT_V', 'CTRL_B'):
+                cursor_idx = max(0, cursor_idx - page_step)
+            elif key in ('PGDN', 'v', 'CTRL_V', 'CTRL_F'):
+                cursor_idx = min(max(0, len(ov_entries) - 1), cursor_idx + page_step)
+            elif key in ('u', 'CTRL_U'):
+                cursor_idx = max(0, cursor_idx - half_step)
+            elif key in ('d', 'CTRL_D'):
+                cursor_idx = min(max(0, len(ov_entries) - 1), cursor_idx + half_step)
+            elif key in ('HOME', 'g', '<'):
+                cursor_idx = 0
+            elif key in ('END', 'G', '>'):
+                cursor_idx = max(0, len(ov_entries) - 1)
             elif key in ('SPACE', 'LEFT', 'RIGHT') and ov_entries:
                 etype, eobj, _ = ov_entries[cursor_idx]
                 if etype == 'folder':
