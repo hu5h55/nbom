@@ -31,7 +31,7 @@ Exit Codes:
   - 1: Export I/O failure or unrecoverable runtime error.
 """
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 import argparse
 import csv
@@ -2222,7 +2222,7 @@ def collect_local_binaries(os_info: dict, collected_at: str, known_names: set) -
           * Directories: /usr/local/bin and ~/.local/bin (executable files only).
           * File headers: First 4,096 bytes of each non-ELF script (passive read).
           * Subprocesses (strict allowlist): `<path> --version` ONLY for names in
-            safe_version_bins = {'n', 'agy', 'rustic', 'duviz', 'bb', 'yt-dlp'}.
+            safe_version_bins = {'n', 'agy', 'rustic', 'duviz', 'yt-dlp'}.
 
     Objective:
       Inventory standalone local executables without executing untrusted binaries:
@@ -2262,7 +2262,8 @@ def collect_local_binaries(os_info: dict, collected_at: str, known_names: set) -
     seen = set(known_names)
 
     # Step 1: Define explicit read-only allowlist and target local bin directories.
-    safe_version_bins = {'n', 'agy', 'rustic', 'duviz', 'bb', 'yt-dlp'}
+    # Never include multiplexer launchers (such as 'bb') that ignore --version and spawn sessions.
+    safe_version_bins = {'n', 'agy', 'rustic', 'duviz', 'yt-dlp'}
     scan_dirs = [Path('/usr/local/bin'), Path.home() / '.local' / 'bin']
 
     # Step 2: Walk each bin directory, extract version passively, and record package.

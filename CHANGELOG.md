@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.2] - 2026-12-25
+
+### Fixed
+- **Removed `bb` from `safe_version_bins` in `collect_local_binaries()`**: `nbom` previously probed `~/.local/bin/bb --version` during inventory and `@reboot`/`02:30` `update-nbom-motd` cron runs. Because `bb` ignores `--version` and starts a plain `tmux` session (`main`) on the default socket, it silently hijacked subsequent `byobu` launches with an unconfigured `/bin/sh` tmux server (`C-b` prefix, green bar). `bb` is now inspected passively only (header/mtime), with a regression test (`test_local_binaries_never_executes_bb`) preventing re-introduction.
+
+---
+
 ## [1.3.1] - 2026-12-20
 
 ### Added

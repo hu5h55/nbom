@@ -289,6 +289,33 @@ class TestAuditHardening(unittest.TestCase):
         self.assertEqual(nc_findings[0]['component'], 'my-nextcloud-app/richdocumentscode')
         self.assertIn('my-nextcloud-app', nc_findings[0]['remediation'])
 
+    def test_local_binaries_never_executes_bb(self):
+        """Ensure collect_local_binaries inspects 'bb' passively and never executes it with --version."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            local_bin = fake_home / '.local' / 'bin'
+            local_bin.mkdir(parents=True)
+            bb_script = local_bin / 'bb'
+            bb_script.write_text('#!/usr/bin/env bash\ntmux new-session -d -s main\n', encoding='utf-8')
+            bb_script.chmod(0o755)
+
+            probed_cmds = []
+
+            def fake_run_cmd(cmd, timeout=2.0):
+                """Record any subprocess invocation attempted during local binary discovery."""
+                probed_cmds.append(cmd)
+                return 0, '1.0.0', ''
+
+            os_info = {'id': 'ubuntu', 'host': 'fv', 'arch': 'x86_64'}
+            with mock.patch.object(nbom.Path, 'home', return_value=fake_home), \
+                 mock.patch.object(nbom, 'run_cmd', side_effect=fake_run_cmd):
+                pkgs = nbom.collect_local_binaries(os_info, '2026-12-25T00:00:00Z', set())
+
+        bb_pkgs = [p for p in pkgs if p['name'] == 'bb']
+        self.assertEqual(len(bb_pkgs), 1)
+        self.assertTrue(bb_pkgs[0]['version'].startswith('local-'))
+        self.assertFalse(any(Path(cmd[0]).name == 'bb' for cmd in probed_cmds))
+
 
 class TestCLI(unittest.TestCase):
     """Verify CLI flag execution, live SBOM export, and Braille progress spinner behavior."""
