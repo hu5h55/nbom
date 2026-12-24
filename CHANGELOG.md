@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.1] - 2026-12-25
+
+### Changed
+- **Dynamic Full-Width Layout**: Removed the hardcoded `116`-column upper width cap in `compute_layout()` so `nbom` scales smoothly across the full terminal width (symmetric 2-col margins) on any screen size.
+
+---
+
 ## [1.4.0] - 2026-12-25
 
 ### Added

@@ -31,7 +31,7 @@ Exit Codes:
   - 1: Export I/O failure or unrecoverable runtime error.
 """
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 import argparse
 import csv
@@ -4428,10 +4428,11 @@ def compute_layout(term_cols: int) -> dict:
       - External Sources: None.
 
     Objective:
-      Compute the 5-column SBOM grid geometry clamped to an outer frame of
-      [84, 116] columns: fixed widths for ECOSYSTEM (9), SCOPE (8), and CATEGORY
-      (10), splitting remaining width ~54%/46% between PACKAGE (>= 22) and
-      VERSION (>= 16) so borders align cleanly on both narrow and ultrawide screens.
+      Compute the 5-column SBOM grid geometry dynamically across the full
+      terminal width (floor 84 cols, zero hardcoded upper cap): fixed widths
+      for ECOSYSTEM (9), SCOPE (8), and CATEGORY (10), splitting remaining
+      width ~54%/46% between PACKAGE (>= 22) and VERSION (>= 16) so borders
+      align cleanly on both narrow and ultrawide screens.
 
     Output:
       - Return (dict): 4-key layout dict ('headers', 'aligns', 'widths',
@@ -4446,7 +4447,7 @@ def compute_layout(term_cols: int) -> dict:
           'inner_w': 102,
       }  # for term_cols=108
     """
-    target_outer = max(84, min(116, term_cols - 4))
+    target_outer = max(84, term_cols - 4)
     inner_w = target_outer - 2
     avail = inner_w - 14  # 5 cols * 2 padding + 4 internal separators
     w_eco   = 9
