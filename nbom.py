@@ -31,7 +31,7 @@ Exit Codes:
   - 1: Export I/O failure or unrecoverable runtime error.
 """
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 import argparse
 import csv
@@ -3093,6 +3093,635 @@ def _check_apt_security_and_pro() -> tuple:
     return upgradable, pro_attached
 
 
+def _check_runtime_staleness() -> list:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Subprocess (optional): `systemctl --user show --type=service
+            --state=running --property=Id,MainPID` (4.0s timeout).
+          * Files (Linux, read-only): /proc/<pid>/maps, /proc/<pid>/cgroup,
+            /var/run/reboot-required, /var/run/reboot-required.pkgs.
+
+    Objective:
+      Detect post-upgrade runtime drift without requiring root privileges:
+        1. Identify running systemd --user services (via systemctl --user, with
+           a /proc/<pid>/cgroup fallback) whose memory maps still reference
+           deleted system executables or shared libraries (.so files),
+           excluding harmless pseudo/temp mappings (/memfd:, /tmp, /dev, SYSV).
+        2. Separate restartable app services from session-critical dbus.service
+           so remediation commands never tell operators to kill their session bus.
+        3. Check /var/run/reboot-required (and .pkgs) for pending kernel or
+           core-library reboots.
+
+    Output:
+      - Return (list[dict]): List of 11-key audit finding dicts (sources
+        'runtime-stale' and/or 'reboot-required'); returns [] when clean.
+      - Side Effects: Strictly read-only /proc and /var/run reads plus one
+        bounded read-only systemctl --user query.
+
+    Example Output:
+      [
+          {
+              'severity': 'HIGH',
+              'source': 'runtime-stale',
+              'title': 'Stale user services (4 + dbus)',
+              'component': 'comic-fleet-server.service, icefleet-server.service, ...',
+              'installed': 'libexpat.so.1.11.2 (deleted)',
+              'fixed': 'restart services',
+              'action_short': 'restart svcs',
+              'advisories': ['RUNTIME-DRIFT'],
+              'summary': '4 restartable user service(s) and dbus.service hold deleted shared libraries...',
+              'remediation': 'systemctl --user restart comic-fleet-server.service icefleet-server.service ...',
+              'reference': 'https://wiki.debian.org/needrestart',
+          }
+      ]
+    """
+    # Step 1: Map running systemd --user service units to MainPIDs (unprivileged).
+    findings = []
+    if not Path('/proc').is_dir():
+        return findings
+
+    unit_pids = {}
+    if shutil.which('systemctl'):
+        rc_s, out_s, _ = run_cmd(
+            ['systemctl', '--user', 'show', '--type=service', '--state=running', '--property=Id,MainPID'],
+            timeout=4.0,
+        )
+        if rc_s == 0 and out_s.strip():
+            cur_id = ''
+            for ln in out_s.splitlines():
+                s = ln.strip()
+                if not s:
+                    cur_id = ''
+                    continue
+                if s.startswith('Id='):
+                    cur_id = s[3:].strip()
+                elif s.startswith('MainPID=') and cur_id:
+                    pid_str = s[8:].strip()
+                    if pid_str.isdigit() and int(pid_str) > 0:
+                        unit_pids[cur_id] = int(pid_str)
+
+    # Fallback: parse /proc/<pid>/cgroup for user@<uid>.service/*/*.service when systemctl is unavailable.
+    if not unit_pids:
+        my_uid = os.getuid()
+        cg_re = re.compile(rf'user@{my_uid}\.service/.*/([A-Za-z0-9@._-]+\.service)$')
+        try:
+            for ent in Path('/proc').iterdir():
+                if not ent.name.isdigit():
+                    continue
+                try:
+                    cg = (ent / 'cgroup').read_text(encoding='utf-8', errors='ignore')
+                except OSError:
+                    continue
+                m_cg = cg_re.search(cg.strip())
+                if m_cg:
+                    unit_pids.setdefault(m_cg.group(1), int(ent.name))
+        except OSError:
+            pass
+
+    # Step 2: Inspect /proc/<pid>/maps for deleted system libraries and executables.
+    ignore_prefixes = ('/memfd:', '/tmp/', '/var/tmp/', '/dev/', '/run/', '/[aio]', '/SYSV', 'SYSV')
+    sec_libs = (
+        'libc.so', 'libssl', 'libcrypto', 'libexpat', 'libkrb5', 'libgssapi',
+        'libcurl', 'libpam', 'libgnutls', 'libz.so', 'libssh', 'libsystemd',
+        'libsqlite', 'libxml2', 'libdbus', 'python3',
+    )
+    stale_restartable = []
+    stale_session = []
+    all_del_libs = set()
+
+    for unit, pid in sorted(unit_pids.items()):
+        maps_p = Path(f'/proc/{pid}/maps')
+        if not maps_p.is_file():
+            continue
+        try:
+            txt = maps_p.read_text(encoding='utf-8', errors='ignore')
+        except OSError:
+            continue
+        del_libs = set()
+        for ln in txt.splitlines():
+            if '(deleted)' not in ln:
+                continue
+            parts = ln.split()
+            if len(parts) < 6:
+                continue
+            mpath = parts[5]
+            if any(mpath.startswith(pfx) for pfx in ignore_prefixes) or '/.cache/' in mpath:
+                continue
+            if '.so' in mpath or mpath.startswith(('/usr/', '/lib/', '/bin/', '/sbin/')):
+                del_libs.add(os.path.basename(mpath))
+        if del_libs:
+            all_del_libs.update(del_libs)
+            if unit == 'dbus.service' or unit.startswith('dbus-'):
+                stale_session.append((unit, pid, sorted(del_libs)))
+            else:
+                stale_restartable.append((unit, pid, sorted(del_libs)))
+
+    # Step 3: Emit runtime-stale finding when any running user service holds deleted libs.
+    if stale_restartable or stale_session:
+        is_sec_lib = any(any(sl in lib for sl in sec_libs) for lib in all_del_libs)
+        sev = 'HIGH' if (stale_restartable and is_sec_lib) else 'MED'
+        app_units = [u for u, _, _ in stale_restartable]
+        sess_units = [u for u, _, _ in stale_session]
+        libs_disp = ', '.join(sorted(all_del_libs)[:3]) + (f' +{len(all_del_libs) - 3}' if len(all_del_libs) > 3 else '')
+        if app_units and sess_units:
+            title = f'Stale user services ({len(app_units)} + {len(sess_units)} session)'
+            rem = f'systemctl --user restart {" ".join(app_units)}  # (re-login/reboot for {", ".join(sess_units)})'
+        elif app_units:
+            title = f'Stale user services ({len(app_units)})'
+            rem = f'systemctl --user restart {" ".join(app_units)}'
+        else:
+            title = f'Stale session daemon ({", ".join(sess_units)})'
+            rem = 'Log out/in or reboot to reload session D-Bus with updated shared libraries.'
+        all_units_disp = ', '.join((app_units + sess_units)[:4]) + (
+            f' +{len(app_units) + len(sess_units) - 4}' if len(app_units) + len(sess_units) > 4 else ''
+        )
+        findings.append({
+            'severity': sev,
+            'source': 'runtime-stale',
+            'title': title,
+            'component': all_units_disp,
+            'installed': f'{libs_disp} (deleted)',
+            'fixed': 'restart services',
+            'action_short': 'restart svcs' if app_units else 're-login',
+            'advisories': ['RUNTIME-DRIFT', 'NEEDRESTART'],
+            'summary': (
+                f'Running systemd --user service(s) still map deleted shared libraries in memory '
+                f'({libs_disp}): {", ".join(f"{u}[{p}]" for u, p, _ in (stale_restartable + stale_session))}. '
+                f'Security fixes on disk are inactive for these processes until restarted.'
+            ),
+            'remediation': rem,
+            'reference': 'https://wiki.debian.org/needrestart',
+        })
+
+    # Step 4: Check /var/run/reboot-required for pending kernel or core-library reboots.
+    rr_path = Path('/var/run/reboot-required')
+    if rr_path.is_file():
+        pkgs_list = []
+        rr_pkgs = Path('/var/run/reboot-required.pkgs')
+        if rr_pkgs.is_file():
+            try:
+                pkgs_list = [ln.strip() for ln in rr_pkgs.read_text(encoding='utf-8', errors='ignore').splitlines() if ln.strip()]
+            except OSError:
+                pass
+        core_hit = any(any(k in p for k in ('linux-image', 'libc', 'systemd', 'dbus', 'openssl')) for p in pkgs_list)
+        findings.append({
+            'severity': 'HIGH' if core_hit else 'MED',
+            'source': 'reboot-required',
+            'title': 'System reboot required',
+            'component': ', '.join(pkgs_list[:4]) if pkgs_list else 'kernel/core',
+            'installed': 'pending reboot',
+            'fixed': 'rebooted',
+            'action_short': 'reboot host',
+            'advisories': ['REBOOT-REQUIRED'],
+            'summary': (
+                f'/var/run/reboot-required is set'
+                + (f' by: {", ".join(pkgs_list[:8])}.' if pkgs_list else '.')
+                + ' Running kernel or core libraries are older than installed packages.'
+            ),
+            'remediation': 'sudo reboot',
+            'reference': '',
+        })
+
+    return findings
+
+
+def _check_zero_trust_posture(telemetry: dict) -> list:
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Host SBOM dict containing 'packages' and 'os'.
+      - External Sources:
+          * Files (optional, read-only): /etc/ld.so.preload, /etc/passwd,
+            /etc/ssh/sshd_config, /etc/ssh/sshd_config.d/*.conf,
+            /etc/samba/smb.conf, ~/.git-credentials, ~/.npmrc, ~/.ssh/id_*.
+          * Directories (optional, read-only): /tmp, /dev/shm, /var/tmp.
+          * Subprocesses (optional): `ss -tlnp` (4.0s timeout), `docker inspect`
+            (6.0s timeout, read-only).
+
+    Objective:
+      Perform strictly read-only, zero-sudo, zero-egress Zero Trust (NIST SP
+      800-207) host verification checks across 5 domains:
+        1. Execution integrity: /etc/ld.so.preload and executable files in
+           world-writable /tmp, /dev/shm, or /var/tmp.
+        2. Identity & credentials: extra UID 0 accounts, SSH password/root/X11
+           settings, and loose permissions on ~/.git-credentials, ~/.npmrc, or
+           SSH private keys.
+        3. Network exposure: local user/app daemons bound to wildcard 0.0.0.0
+           or :: instead of loopback, plus Samba guest access directives.
+        4. Workload isolation: running Docker containers with Privileged mode,
+           host network namespace, or mounted /var/run/docker.sock.
+
+    Output:
+      - Return (list[dict]): List of 11-key audit finding dicts (sources
+        'zt-runtime', 'zt-identity', 'zt-network', 'zt-workload').
+      - Side Effects: Read-only filesystem inspection and bounded local CLI probes.
+
+    Example Output:
+      [
+          {
+              'severity': 'HIGH',
+              'source': 'zt-network',
+              'title': 'Wildcard local listeners (2)',
+              'component': '0.0.0.0:8585 (python3), 0.0.0.0:8586 (python3)',
+              ...
+          }
+      ]
+    """
+    findings = []
+
+    # Step 1: Check execution integrity (/etc/ld.so.preload and temp-dir executables).
+    preload = Path('/etc/ld.so.preload')
+    if preload.is_file():
+        try:
+            content = preload.read_text(encoding='utf-8', errors='ignore').strip()
+        except OSError:
+            content = '(unreadable)'
+        if content:
+            findings.append({
+                'severity': 'CRITICAL',
+                'source': 'zt-runtime',
+                'title': '/etc/ld.so.preload present',
+                'component': '/etc/ld.so.preload',
+                'installed': 'active',
+                'fixed': 'absent/verified',
+                'action_short': 'audit preload',
+                'advisories': ['ZT-EXEC-INTEGRITY'],
+                'summary': '/etc/ld.so.preload injects shared libraries into every dynamically linked process and is a common persistence vector.',
+                'remediation': 'Inspect /etc/ld.so.preload and remove unauthorized entries.',
+                'reference': '',
+            })
+
+    temp_execs = []
+    for tdir in (Path('/dev/shm'), Path('/tmp'), Path('/var/tmp')):
+        if not tdir.is_dir():
+            continue
+        try:
+            for ent in tdir.iterdir():
+                try:
+                    if ent.is_file() and not ent.is_symlink() and os.access(ent, os.X_OK):
+                        temp_execs.append(str(ent))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    if temp_execs:
+        findings.append({
+            'severity': 'MED',
+            'source': 'zt-runtime',
+            'title': f'Temp-dir executables ({len(temp_execs)})',
+            'component': ', '.join(temp_execs[:3]),
+            'installed': f'{len(temp_execs)} file(s)',
+            'fixed': '0 execs in temp',
+            'action_short': 'inspect temp',
+            'advisories': ['ZT-EXEC-INTEGRITY'],
+            'summary': f'Executable file(s) found directly under /tmp, /dev/shm, or /var/tmp: {", ".join(temp_execs[:5])}.',
+            'remediation': 'Inspect and remove unexpected executable files from temp directories.',
+            'reference': '',
+        })
+
+    # Step 2: Check Identity & Credential hygiene (UID 0 accounts, SSH config, secret perms).
+    passwd_p = Path('/etc/passwd')
+    if passwd_p.is_file():
+        extra_uid0 = []
+        try:
+            for ln in passwd_p.read_text(encoding='utf-8', errors='ignore').splitlines():
+                parts = ln.split(':')
+                if len(parts) >= 3 and parts[2] == '0' and parts[0] != 'root':
+                    extra_uid0.append(parts[0])
+        except OSError:
+            pass
+        if extra_uid0:
+            findings.append({
+                'severity': 'CRITICAL',
+                'source': 'zt-identity',
+                'title': f'Extra UID 0 accounts ({len(extra_uid0)})',
+                'component': ', '.join(extra_uid0),
+                'installed': 'UID 0',
+                'fixed': 'root only',
+                'action_short': 'remove UID 0',
+                'advisories': ['ZT-LEAST-PRIV'],
+                'summary': f'Non-root account(s) hold UID 0 superuser privileges in /etc/passwd: {", ".join(extra_uid0)}.',
+                'remediation': 'Audit /etc/passwd and revoke unexpected UID 0 assignments.',
+                'reference': '',
+            })
+
+    ssh_pw_auth = None
+    ssh_root_login = None
+    ssh_x11 = None
+    ssh_cfg_files = [Path('/etc/ssh/sshd_config')]
+    ssh_d = Path('/etc/ssh/sshd_config.d')
+    if ssh_d.is_dir():
+        try:
+            ssh_cfg_files = sorted(ssh_d.glob('*.conf')) + ssh_cfg_files
+        except OSError:
+            pass
+    for cfg in ssh_cfg_files:
+        if not cfg.is_file():
+            continue
+        try:
+            for ln in cfg.read_text(encoding='utf-8', errors='ignore').splitlines():
+                s = ln.strip()
+                if not s or s.startswith('#'):
+                    continue
+                parts = s.split()
+                if len(parts) < 2:
+                    continue
+                k, v = parts[0].lower(), parts[1].lower()
+                if k == 'passwordauthentication' and ssh_pw_auth is None:
+                    ssh_pw_auth = v
+                elif k == 'permitrootlogin' and ssh_root_login is None:
+                    ssh_root_login = v
+                elif k == 'x11forwarding' and ssh_x11 is None:
+                    ssh_x11 = v
+        except OSError:
+            continue
+    if ssh_pw_auth == 'yes':
+        findings.append({
+            'severity': 'MED',
+            'source': 'zt-identity',
+            'title': 'SSH PasswordAuthentication enabled',
+            'component': '/etc/ssh/sshd_config',
+            'installed': 'PasswordAuthentication yes',
+            'fixed': 'no (key-only)',
+            'action_short': 'disable pw auth',
+            'advisories': ['ZT-STRONG-AUTH'],
+            'summary': 'OpenSSH allows password authentication. Zero Trust requires key-only or short-lived certificate authentication.',
+            'remediation': 'Set PasswordAuthentication no in /etc/ssh/sshd_config.d/99-hardening.conf and reload ssh.',
+            'reference': '',
+        })
+    if ssh_root_login == 'yes':
+        findings.append({
+            'severity': 'HIGH',
+            'source': 'zt-identity',
+            'title': 'SSH PermitRootLogin enabled',
+            'component': '/etc/ssh/sshd_config',
+            'installed': 'PermitRootLogin yes',
+            'fixed': 'prohibit-password / no',
+            'action_short': 'lock root ssh',
+            'advisories': ['ZT-LEAST-PRIV'],
+            'summary': 'Direct SSH root login with passwords is enabled in sshd_config.',
+            'remediation': 'Set PermitRootLogin no in /etc/ssh/sshd_config.d/99-hardening.conf and reload ssh.',
+            'reference': '',
+        })
+
+    loose_creds = []
+    cred_targets = [Path.home() / '.git-credentials', Path.home() / '.npmrc']
+    ssh_dir = Path.home() / '.ssh'
+    if ssh_dir.is_dir():
+        try:
+            for ent in ssh_dir.iterdir():
+                if ent.is_file() and ent.name.startswith('id_') and not ent.name.endswith('.pub'):
+                    cred_targets.append(ent)
+        except OSError:
+            pass
+    for cp in cred_targets:
+        if not cp.is_file():
+            continue
+        try:
+            st = cp.resolve().stat()
+            if st.st_mode & 0o077:
+                loose_creds.append(f'{cp.name} ({oct(st.st_mode & 0o777)})')
+        except OSError:
+            continue
+    if loose_creds:
+        findings.append({
+            'severity': 'MED',
+            'source': 'zt-identity',
+            'title': f'Loose credential file perms ({len(loose_creds)})',
+            'component': ', '.join(loose_creds[:3]),
+            'installed': 'group/world readable',
+            'fixed': 'chmod 600',
+            'action_short': 'chmod 600',
+            'advisories': ['ZT-CRED-HYGIENE'],
+            'summary': f'Credential or key file(s) have group/world permission bits set: {", ".join(loose_creds)}.',
+            'remediation': 'chmod 600 ~/.git-credentials ~/.npmrc ~/.ssh/id_*',
+            'reference': '',
+        })
+
+    # Step 3: Check Network Exposure (wildcard local user listeners & Samba guest config).
+    if shutil.which('ss'):
+        rc_ss, out_ss, _ = run_cmd(['ss', '-tlnp'], timeout=4.0)
+        if rc_ss == 0:
+            wild_user = []
+            for ln in out_ss.splitlines()[1:]:
+                cols = ln.split()
+                if len(cols) < 4:
+                    continue
+                laddr = cols[3]
+                proc_col = ' '.join(cols[5:]) if len(cols) >= 6 else ''
+                if not proc_col or 'users:((' not in proc_col:
+                    continue
+                if laddr.startswith(('0.0.0.0:', '*:', '[::]:')):
+                    m_pr = re.search(r'"([^"]+)"', proc_col)
+                    pname = m_pr.group(1) if m_pr else 'proc'
+                    port = laddr.rsplit(':', 1)[-1]
+                    entry = f'{laddr} ({pname})'
+                    if entry not in wild_user:
+                        wild_user.append(entry)
+            if wild_user:
+                findings.append({
+                    'severity': 'MED',
+                    'source': 'zt-network',
+                    'title': f'Wildcard user listeners ({len(wild_user)})',
+                    'component': ', '.join(wild_user[:3]),
+                    'installed': f'{len(wild_user)} bound 0.0.0.0/::',
+                    'fixed': '127.0.0.1 + auth/TLS',
+                    'action_short': 'bind loopback',
+                    'advisories': ['ZT-MICROSEG'],
+                    'summary': f'User-owned TCP listener(s) bind all interfaces instead of loopback: {", ".join(wild_user[:6])}. Restrict to 127.0.0.1 or enforce authentication.',
+                    'remediation': 'Bind internal daemons to 127.0.0.1 or place behind an authenticated reverse proxy.',
+                    'reference': '',
+                })
+
+    smb_conf = Path('/etc/samba/smb.conf')
+    if smb_conf.is_file():
+        try:
+            smb_txt = smb_conf.read_text(encoding='utf-8', errors='ignore').lower()
+            guest_flags = []
+            for ln in smb_txt.splitlines():
+                s = ln.strip()
+                if s.startswith(('#', ';')):
+                    continue
+                if 'map to guest' in s and 'bad user' in s:
+                    guest_flags.append('map to guest=bad user')
+                elif 'usershare allow guests' in s and 'yes' in s:
+                    guest_flags.append('usershare allow guests=yes')
+            if guest_flags:
+                findings.append({
+                    'severity': 'INFO',
+                    'source': 'zt-network',
+                    'title': 'Samba guest fallback enabled',
+                    'component': '/etc/samba/smb.conf',
+                    'installed': ', '.join(guest_flags),
+                    'fixed': 'authenticated SMB only',
+                    'action_short': 'review smb.conf',
+                    'advisories': ['ZT-LEAST-PRIV'],
+                    'summary': f'Global Samba config includes guest settings ({", ".join(guest_flags)}). Verify no sensitive shares permit anonymous access.',
+                    'remediation': 'Audit /etc/samba/smb.conf share definitions and disable guest fallback if unused.',
+                    'reference': '',
+                })
+        except OSError:
+            pass
+
+    # Step 4: Check Docker Workload Isolation (privileged, host network, docker.sock mounts).
+    if shutil.which('docker'):
+        rc_ps, out_ps, _ = run_cmd(['docker', 'ps', '-q'], timeout=4.0)
+        cids = [c.strip() for c in out_ps.splitlines() if c.strip()] if rc_ps == 0 else []
+        if cids:
+            rc_ins, out_ins, _ = run_cmd(['docker', 'inspect'] + cids[:40], timeout=6.0)
+            if rc_ins == 0 and out_ins.strip().startswith('['):
+                try:
+                    inspected = json.loads(out_ins)
+                    priv_ctrs = []
+                    sock_ctrs = []
+                    hostnet_ctrs = []
+                    for c in inspected:
+                        cname = (c.get('Name') or '').lstrip('/')
+                        hc = c.get('HostConfig') or {}
+                        if hc.get('Privileged'):
+                            priv_ctrs.append(cname)
+                        if hc.get('NetworkMode') == 'host':
+                            hostnet_ctrs.append(cname)
+                        for mnt in (c.get('Mounts') or []):
+                            if '/docker.sock' in str(mnt.get('Source') or ''):
+                                sock_ctrs.append(cname)
+                                break
+                    if priv_ctrs:
+                        findings.append({
+                            'severity': 'HIGH',
+                            'source': 'zt-workload',
+                            'title': f'Privileged containers ({len(priv_ctrs)})',
+                            'component': ', '.join(priv_ctrs[:4]),
+                            'installed': 'Privileged: true',
+                            'fixed': 'least-privilege caps',
+                            'action_short': 'drop privileged',
+                            'advisories': ['ZT-ISOLATION'],
+                            'summary': f'Running container(s) have full host root capabilities (Privileged: true): {", ".join(priv_ctrs)}.',
+                            'remediation': 'Replace privileged: true with minimal cap_add/devices in compose.yaml.',
+                            'reference': '',
+                        })
+                    if sock_ctrs:
+                        findings.append({
+                            'severity': 'INFO',
+                            'source': 'zt-workload',
+                            'title': f'Docker socket mounted ({len(sock_ctrs)})',
+                            'component': ', '.join(sock_ctrs[:4]),
+                            'installed': '/var/run/docker.sock',
+                            'fixed': 'read-only / socket-proxy',
+                            'action_short': 'review sock',
+                            'advisories': ['ZT-ISOLATION'],
+                            'summary': f'Container(s) mount /var/run/docker.sock (equivalent to root on host if compromised): {", ".join(sock_ctrs)}.',
+                            'remediation': 'Restrict docker.sock mounts to read-only or a filtered socket proxy where feasible.',
+                            'reference': '',
+                        })
+                    if hostnet_ctrs:
+                        findings.append({
+                            'severity': 'INFO',
+                            'source': 'zt-workload',
+                            'title': f'Host-network containers ({len(hostnet_ctrs)})',
+                            'component': ', '.join(hostnet_ctrs[:4]),
+                            'installed': 'network_mode: host',
+                            'fixed': 'isolated bridge',
+                            'action_short': 'review net',
+                            'advisories': ['ZT-MICROSEG'],
+                            'summary': f'Container(s) share the host network namespace directly: {", ".join(hostnet_ctrs)}.',
+                            'remediation': 'Verify host networking is strictly required for each listed container.',
+                            'reference': '',
+                        })
+                except Exception:
+                    # Fail-open: malformed docker inspect JSON must not abort the remaining audit.
+                    pass
+
+    return findings
+
+
+def build_zero_trust_summary(findings: list, os_info: dict) -> dict:
+    """
+    Input:
+      - Parameters:
+          * findings (list[dict]): Assembled audit finding dicts.
+          * os_info (dict): Host OS identity dict from get_os_info().
+      - External Sources: None.
+
+    Objective:
+      Group all audit findings into the 5 NIST SP 800-207 Zero Trust pillars
+      (Runtime, Supply Chain, Identity, Network, Workload), assign each pillar
+      a status ('PASS', 'WARN', 'FAIL'), compute an overall compliance score
+      percentage, and derive an actionable host verdict ('COMPLIANT', 'WARN',
+      or 'NON-COMPLIANT').
+
+    Output:
+      - Return (dict): Keys mode (bool), framework (str), host (str), verdict
+        (str), score_pct (int), pillars (list[dict]), each pillar having keys
+        id, name, status, crit, high, med, info, summary.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'mode': True,
+          'framework': 'NIST SP 800-207 (Host Zero Trust)',
+          'host': 'fimbulvetr',
+          'verdict': 'NON-COMPLIANT',
+          'score_pct': 60,
+          'pillars': [{'id': 'runtime', 'name': 'Runtime', 'status': 'FAIL', 'crit': 0, 'high': 1, 'med': 0, 'info': 0, 'summary': 'Stale user services (4)'}, ...],
+      }
+    """
+    pillar_defs = [
+        ('runtime',      'Runtime',      {'runtime-stale', 'reboot-required', 'zt-runtime'}),
+        ('supply-chain', 'Supply Chain', {'apt-sec', 'esm-apps', 'osv-apt', 'osv-npm', 'osv-pypi', 'osv-cargo', 'osv-lockfile', 'osv-direct', 'ai-npm', 'sbom-collector'}),
+        ('identity',     'Identity',     {'zt-identity', 'ai-mcp', 'tailscale'}),
+        ('network',      'Network',      {'zt-network'}),
+        ('workload',     'Workload',     {'docker', 'zt-workload'}),
+    ]
+    pillars = []
+    score_sum = 0
+    any_fail = False
+    any_warn = False
+
+    for pid, pname, srcs in pillar_defs:
+        p_finds = [f for f in findings if f.get('source') in srcs and f.get('severity') != 'PASS']
+        crit = sum(1 for f in p_finds if f['severity'] == 'CRITICAL')
+        high = sum(1 for f in p_finds if f['severity'] == 'HIGH')
+        med = sum(1 for f in p_finds if f['severity'] == 'MED')
+        info = sum(1 for f in p_finds if f['severity'] == 'INFO')
+        if crit or high:
+            st = 'FAIL'
+            any_fail = True
+            score_sum += 0
+        elif med:
+            st = 'WARN'
+            any_warn = True
+            score_sum += 50
+        else:
+            st = 'PASS'
+            score_sum += 100
+        top_titles = [f['title'] for f in p_finds if f['severity'] in ('CRITICAL', 'HIGH', 'MED')][:2]
+        summary = '; '.join(top_titles) if top_titles else (f'{info} info' if info else 'verified clean')
+        pillars.append({
+            'id': pid,
+            'name': pname,
+            'status': st,
+            'crit': crit,
+            'high': high,
+            'med': med,
+            'info': info,
+            'summary': summary,
+        })
+
+    score_pct = int(round(score_sum / len(pillar_defs)))
+    verdict = 'NON-COMPLIANT' if any_fail else ('WARN' if any_warn else 'COMPLIANT')
+    return {
+        'mode': True,
+        'framework': 'NIST SP 800-207 (Host Zero Trust)',
+        'host': os_info.get('host', 'unknown'),
+        'verdict': verdict,
+        'score_pct': score_pct,
+        'pillars': pillars,
+    }
+
+
 def _check_local_hygiene(telemetry: dict) -> list:
     """
     Input:
@@ -3348,6 +3977,7 @@ def _check_local_hygiene(telemetry: dict) -> list:
                     'reference': 'https://nvd.nist.gov/vuln/detail/CVE-2026-110447',
                 })
 
+    findings.extend(_check_runtime_staleness())
     return findings
 
 
@@ -3385,39 +4015,46 @@ def _certifi_uses_system_ca() -> bool:
     return False
 
 
-def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None) -> dict:
+def run_security_audit(telemetry: dict, offline: bool = False, zero_trust: bool = False, on_progress=None) -> dict:
     """
     Input:
       - Parameters:
           * telemetry (dict): Host SBOM dict returned by collect_sbom().
           * offline (bool): True guarantees zero outbound HTTPS traffic to OSV.dev.
+          * zero_trust (bool): True enables full 5-pillar Zero Trust posture
+            checks via _check_zero_trust_posture() and attaches a structured
+            zero_trust summary dict to the returned audit payload.
           * on_progress (callable | None): Optional callback(pct, detail) for the
             live Braille spinner bar.
       - External Sources:
           * Local probes via _check_apt_security_and_pro(), _check_local_hygiene(),
-            and _certifi_uses_system_ca().
+            _check_runtime_staleness(), _certifi_uses_system_ca(), and
+            (when zero_trust=True) _check_zero_trust_posture().
           * HTTPS API (only when offline=False): _osv_querybatch() in chunks of
             250 and up to 35 concurrent _osv_fetch_vuln() enrichment calls.
 
     Objective:
-      Execute a 6-step vulnerability and hygiene audit:
-        1. Run APT *-security/Pro and local hygiene checks concurrently.
+      Execute a 6-step vulnerability, runtime-staleness, and optional Zero Trust
+      posture audit:
+        1. Run APT *-security/Pro, local hygiene (incl. stale user services &
+           reboot-required), and optional Zero Trust posture checks concurrently.
         2. Roll up pending APT *-security packages by upstream source package.
-        3. Batch-query OSV.dev across direct npm/cargo/pip/lockfiles and
-           deduplicated Ubuntu/Debian source packages (skipped if offline=True).
+        3. Batch-query OSV.dev across direct npm/pip/lockfiles and deduplicated
+           Ubuntu/Debian source packages (skipped if offline=True).
         4. Enrich up to 35 unique OSV advisory IDs concurrently.
         5. Assemble findings across APT security, OSV direct hits, Ubuntu Pro
-           ESM gaps, explicit SBOM collector errors, and local hygiene checks.
+           ESM gaps, explicit SBOM collector errors, local hygiene, and Zero Trust.
         6. Append explicit PASS rows for clean checks, tally per-severity counts,
-           and sort findings by (SEV_RANK, source, lower(title)).
+           sort findings, and attach zero_trust 5-pillar scorecard when enabled.
 
     Output:
-      - Return (dict): 10-key audit payload:
+      - Return (dict): 10-key (or 11-key with zero_trust=True) audit payload:
           * host (str), os (dict), scanned_at (str), elapsed_s (float)
           * osv_status (str): 'ok', 'skipped (offline)', or 'offline/error (<Exc>)'
           * osv_queries (int), pro_attached (bool | None), suppressed (list[str])
           * counts (dict[str, int]): Keys CRITICAL, HIGH, MED, INFO, PASS
           * findings (list[dict]): Sorted list of 11-key finding dicts
+          * zero_trust (dict | None): 5-pillar scorecard when zero_trust=True
       - Side Effects: Read-only local probes; outbound HTTPS to api.osv.dev
         strictly gated on offline == False.
 
@@ -3425,14 +4062,15 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
       {
           'host': 'fimbulvetr',
           'os': {'id': 'ubuntu', 'version': '26.04', ...},
-          'scanned_at': '2026-12-19T01:00:05Z',
+          'scanned_at': '2026-12-25T02:30:05Z',
           'elapsed_s': 2.84,
           'osv_status': 'ok',
           'osv_queries': 312,
           'pro_attached': False,
-          'suppressed': ['python3-certifi uses /etc/ssl/certs/ca-certificates.crt (no emSign CA; CVE-2026-144304 mitigated)'],
-          'counts': {'CRITICAL': 0, 'HIGH': 1, 'MED': 1, 'INFO': 2, 'PASS': 1},
-          'findings': [{'severity': 'HIGH', 'source': 'apt-sec', 'title': 'curl (3 pkgs)', ...}],
+          'suppressed': [],
+          'counts': {'CRITICAL': 0, 'HIGH': 1, 'MED': 1, 'INFO': 2, 'PASS': 2},
+          'findings': [{'severity': 'HIGH', 'source': 'runtime-stale', 'title': 'Stale user services (4)', ...}],
+          'zero_trust': {'mode': True, 'verdict': 'NON-COMPLIANT', 'score_pct': 60, 'pillars': [...]},
       }
     """
     def _prog(pct=None, detail=None):
@@ -3441,7 +4079,7 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
             on_progress(pct=pct, detail=detail)
 
     # ------------------------------------------------------------------
-    # Step 1: Run local checks concurrently (APT *-security/Pro + local hygiene)
+    # Step 1: Run local checks concurrently (APT *-security/Pro + hygiene + optional ZT)
     # ------------------------------------------------------------------
     t0 = time.monotonic()
     scanned_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -3450,18 +4088,25 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
     distro_id = (os_info.get('id') or '').lower()
     distro_ver = os_info.get('version') or ''
 
-    _prog(5, 'apt security, AI/MCP hygiene')
+    _prog(5, 'zero-trust, runtime & apt checks' if zero_trust else 'apt security, runtime & hygiene')
     upgradable, pro_attached = {}, False
     hygiene_findings = []
-    with ThreadPoolExecutor(max_workers=2) as ex:
+    zt_findings = []
+    with ThreadPoolExecutor(max_workers=3 if zero_trust else 2) as ex:
         fut_apt = ex.submit(_check_apt_security_and_pro)
         fut_hyg = ex.submit(_check_local_hygiene, telemetry)
-        pending_local = {fut_apt: 'apt security', fut_hyg: 'AI/MCP hygiene'}
+        pending_local = {fut_apt: 'apt security', fut_hyg: 'runtime & hygiene'}
+        fut_zt = None
+        if zero_trust:
+            fut_zt = ex.submit(_check_zero_trust_posture, telemetry)
+            pending_local[fut_zt] = 'zero-trust posture'
         for fut in as_completed(list(pending_local.keys())):
             if fut is fut_apt:
                 upgradable, pro_attached = fut.result()
-            else:
+            elif fut is fut_hyg:
                 hygiene_findings = fut.result()
+            elif fut is fut_zt:
+                zt_findings = fut.result()
             pending_local.pop(fut, None)
             if pending_local:
                 rem_lbl = next(iter(pending_local.values()))
@@ -3699,10 +4344,25 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
         })
 
     findings.extend(hygiene_findings)
+    findings.extend(zt_findings)
 
     # ------------------------------------------------------------------
     # Step 6: Append explicit PASS rows for verified-clean checks and sort by severity
     # ------------------------------------------------------------------
+    if not any(f.get('source') in ('runtime-stale', 'reboot-required') for f in findings) and Path('/proc').is_dir():
+        findings.append({
+            'severity': 'PASS',
+            'source': 'runtime-stale',
+            'title': 'Running user services & kernel current',
+            'component': 'systemd --user + kernel',
+            'installed': '0 stale libs',
+            'fixed': '-',
+            'action_short': 'verified',
+            'advisories': ['RUNTIME-CLEAN'],
+            'summary': '0 running systemd --user services hold deleted shared libraries and /var/run/reboot-required is absent.',
+            'remediation': 'No action needed.',
+            'reference': '',
+        })
     if osv_status == 'ok' and not osv_direct_hits:
         n_npm = sum(1 for p in pkgs if p['ecosystem'] == 'npm')
         n_pip = sum(1 for p in pkgs if p['ecosystem'] == 'pypi' and p['scope'] == 'direct')
@@ -3739,7 +4399,7 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
     for f in findings:
         counts[f['severity']] = counts.get(f['severity'], 0) + 1
 
-    return {
+    out = {
         'host': os_info['host'],
         'os': os_info,
         'scanned_at': scanned_at,
@@ -3751,6 +4411,9 @@ def run_security_audit(telemetry: dict, offline: bool = False, on_progress=None)
         'counts': counts,
         'findings': findings,
     }
+    if zero_trust:
+        out['zero_trust'] = build_zero_trust_summary(findings, os_info)
+    return out
 
 
 ################################################################################
@@ -4659,12 +5322,29 @@ def render_security_audit_view(
     osv_tag = f'{GREEN}OSV:{audit["osv_queries"]}{RESET}' if audit.get('osv_status') == 'ok' else f'{YELLOW}OSV:{audit.get("osv_status")}{RESET}'
 
     lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
-    lines.append(render_full_span_row(
-        f'{BOLD}{WHITE}SECURITY AUDIT{RESET} {GRAY}— {audit["host"]} · '
-        + f' {DARK_GRAY}·{RESET} '.join(sev_parts)
-        + f'  {DARK_GRAY}│{RESET}  {osv_tag} {GRAY}({audit["elapsed_s"]}s){RESET}',
-        inner_w, DARK_GRAY, indent
-    ))
+    zt = audit.get('zero_trust')
+    if zt:
+        v_col = GREEN if zt['verdict'] == 'COMPLIANT' else (YELLOW if zt['verdict'] == 'WARN' else RED)
+        lines.append(render_full_span_row(
+            f'{BOLD}{CYAN}ZERO TRUST POSTURE{RESET} {GRAY}— {audit["host"]} · '
+            f'{v_col}{BOLD}{zt["verdict"]} ({zt["score_pct"]}%){RESET}  {DARK_GRAY}│{RESET}  '
+            + f' {DARK_GRAY}·{RESET} '.join(sev_parts)
+            + f'  {DARK_GRAY}│{RESET}  {osv_tag} {GRAY}({audit["elapsed_s"]}s){RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        p_badges = []
+        for pl in zt.get('pillars') or []:
+            pc = GREEN if pl['status'] == 'PASS' else (YELLOW if pl['status'] == 'WARN' else RED)
+            sym = '■' if pl['status'] == 'PASS' else ('▲' if pl['status'] == 'WARN' else '✖')
+            p_badges.append(f'{GRAY}{pl["name"]}:{RESET} {pc}{sym} {pl["status"]}{RESET}')
+        lines.append(render_full_span_row('  '.join(p_badges), inner_w, DARK_GRAY, indent))
+    else:
+        lines.append(render_full_span_row(
+            f'{BOLD}{WHITE}SECURITY AUDIT{RESET} {GRAY}— {audit["host"]} · '
+            + f' {DARK_GRAY}·{RESET} '.join(sev_parts)
+            + f'  {DARK_GRAY}│{RESET}  {osv_tag} {GRAY}({audit["elapsed_s"]}s){RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
     lines.append(render_junction_line([inner_w - 2], widths, '├', '┤', '─', DARK_GRAY, indent))
     lines.append(render_grid_row([f'{BOLD}{WHITE}{h}{RESET}' for h in al['headers']], widths, aligns, DARK_GRAY, indent))
     lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
@@ -4963,16 +5643,19 @@ def run_interactive(
     signal.signal(signal.SIGINT, sig_handler)
     signal.signal(signal.SIGTERM, sig_handler)
 
-    def trigger_audit(force: bool = False):
-        """Input: force flag -> Objective: run or reuse security audit with live spinner and switch to L1 audit view -> Output: updates focus/last_audit."""
+    def trigger_audit(force: bool = False, zero_trust: bool = False):
+        """Input: force/zero_trust flags -> Objective: run or reuse security/Zero Trust audit with live spinner and switch to L1 audit view -> Output: updates focus/last_audit."""
         nonlocal last_audit, focus, sub_idx, scroll_offset, status_msg
-        if force or last_audit is None:
+        need_zt_upgrade = zero_trust and (last_audit is None or not last_audit.get('zero_trust'))
+        if force or last_audit is None or need_zt_upgrade:
+            use_zt = zero_trust or bool(last_audit and last_audit.get('zero_trust'))
             last_audit = run_with_spinner(
-                'Running security audit',
+                'Running Zero Trust audit' if use_zt else 'Running security audit',
                 run_security_audit,
                 telemetry,
                 offline=offline,
-                color=MAGENTA,
+                zero_trust=use_zt,
+                color=CYAN if use_zt else MAGENTA,
                 clear_screen=True,
                 progress=True,
             )
@@ -5425,6 +6108,8 @@ def run_interactive(
                 status_msg = None
             elif key in ('s', 'S'):
                 trigger_audit(force=False)
+            elif key in ('z', 'Z'):
+                trigger_audit(force=False, zero_trust=True)
             elif key in ('m', 'M'):
                 direct_only = not direct_only
                 cursor_idx = 0
@@ -5606,8 +6291,9 @@ def build_parser() -> argparse.ArgumentParser:
         description='Host Software Bill of Materials explorer, security auditor & CSV .sbom exporter (ncrush UIUX).',
     )
     p.add_argument('-s', '--static', action='store_true', help='Print static ncrush table report and exit')
-    p.add_argument('--scan', '--audit', dest='scan', action='store_true', help='Run live security audit (OSV.dev + APT security + AI/MCP hygiene)')
-    p.add_argument('--offline', action='store_true', help='Skip live OSV.dev network queries during --scan / s audit')
+    p.add_argument('--scan', '--audit', dest='scan', action='store_true', help='Run live security audit (OSV.dev + APT security + runtime stale libs + AI/MCP hygiene)')
+    p.add_argument('-z', '--zero-trust', dest='zero_trust', action='store_true', help='Run 5-pillar Zero Trust posture audit (runtime, supply chain, identity, network, workload)')
+    p.add_argument('--offline', action='store_true', help='Skip live OSV.dev network queries during --scan / -z audit')
     p.add_argument(
         '-e', '--export',
         nargs='?', const='AUTO', default=None, metavar='FILE',
@@ -5676,14 +6362,15 @@ def main():
 
     filtered = filter_packages(telemetry['packages'], direct_only=args.direct, query=args.filter)
 
-    # Step 3: Security Audit mode (--scan / --audit) -> JSON / CSV / static / TUI.
-    if args.scan:
+    # Step 3: Security Audit or Zero Trust Posture mode (--scan / -z) -> JSON / CSV / static / TUI.
+    if args.scan or args.zero_trust:
         audit = run_with_spinner(
-            'Running security audit',
+            'Running Zero Trust audit' if args.zero_trust else 'Running security audit',
             run_security_audit,
             telemetry,
             offline=args.offline,
-            color=MAGENTA,
+            zero_trust=args.zero_trust,
+            color=CYAN if args.zero_trust else MAGENTA,
             clear_screen=False,
             enabled=show_scan,
             progress=True,

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.0] - 2026-12-25
+
+### Added
+- **Runtime Stale-Library & Reboot Detection**: Added `_check_runtime_staleness()` (zero `sudo`, zero egress) wired into every `--scan` and `-z` audit. Inspects running `systemd --user` service PIDs via `/proc/<pid>/maps` for `(deleted)` shared libraries/executables after `apt upgrade`, separates restartable app services from session-critical `dbus.service`, and flags `/var/run/reboot-required` (+ `.pkgs`).
+- **5-Pillar Zero Trust Posture Mode (`-z` / `--zero-trust` & TUI `z` hotkey)**: Added `_check_zero_trust_posture()` and `build_zero_trust_summary()` covering NIST SP 800-207 pillars (`Runtime`, `Supply Chain`, `Identity`, `Network`, `Workload`), auditing `/etc/ld.so.preload`, temp-dir executables, UID 0 accounts, SSH config (`PasswordAuthentication`/`PermitRootLogin`), credential file permissions, wildcard TCP user listeners, Samba guest fallback, and Docker privileged/host-net/`docker.sock` isolation.
+- **Zero Trust `ncrush` Scorecard View**: Dedicated `ZERO TRUST POSTURE` banner with compliance score/verdict (`COMPLIANT` / `WARN` / `NON-COMPLIANT`) and 5-pillar status bar in TUI, `-s`, and `--json` output.
+
+---
+
 ## [1.3.2] - 2026-12-25
 
 ### Fixed
